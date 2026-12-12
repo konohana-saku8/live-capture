@@ -1,6 +1,8 @@
 # API 一览
 
-Base URL：`http://<手机IP>:8765`（手机局域网地址）。
+Base URL：`http://<手机IP>:8765`（手机局域网地址）。地址不写死：换网络 / 搬家后 IP 会变，
+PC 端可以用 `python -m pctools.core.discover` 自动探测（缓存 → UDP 广播 → 扫本机 /24，
+详见 [pctools/README.md](../pctools/README.md)）。
 
 ## 鉴权
 
@@ -8,11 +10,23 @@ Base URL：`http://<手机IP>:8765`（手机局域网地址）。
 - 公开路由：`GET /api/health`、`GET /api/gate`、`GET /api/emote`。
 - 口令在配置页设置，存 `data/config.json`（API 返回中永不回显明文，只有 `token_set`）。
 
+## 局域网发现（UDP）
+
+服务在 UDP **8766** 上应答广播，不带口令、只回地址：
+
+```
+PC → 255.255.255.255:8766  b"LIVE-CAPTURE-DISCOVER-v1"
+PC ← 服务端                 {"app":"live-capture","lan_ip":"10.55.16.104","port":8765,"ts":...}
+```
+
+`app` 不符就忽略。广播可能因省电策略 / AP 隔离丢失，所以 PC 端兜底还会扫本机 /24
+的 8765 端口并校验 `/api/health`。UDP 和 HTTP 分开监听，发现线程挂掉不影响主服务。
+
 ## GET 路由
 
 | 路由 | 说明 |
 |---|---|
-| `/api/health` | 存活探针（免口令），返回 `{ok:true, ...}` |
+| `/api/health` | 存活探针（免口令），返回 `{ok:true, app:"live-capture", lan_ip, port, ts}`；`app` 供 PC 端确认是自己人，`lan_ip` / `port` 可直接当探测结果用 |
 | `/api/gate` | `{need: bool}` 是否已设口令 |
 | `/api/status` | 采集快照：`capture{rooms[], active, counts, problems}` |
 | `/api/dashboard` | 总数 / SC 金额 / 按房间统计（含 `last_live_at`）/ 高额 SC / 最近 / 12h 时间轴 |

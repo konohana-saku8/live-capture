@@ -20,7 +20,12 @@ bp = Blueprint("public", __name__, url_prefix="/api")
 
 @bp.get("/health")
 def health():
-    return {"ok": True, "ts": int(time.time() * 1000)}
+    # 带 app 标识，PC 端扫网段时能确认是自己人，不会把同端口的别的服务
+    # 当成 capture；lan_ip/port 让探测结果直接可用，省一次推断。
+    rt_ = rt()
+    return {"ok": True, "app": "live-capture",
+            "lan_ip": rt_.lan_ip, "port": rt_.port,
+            "ts": int(time.time() * 1000)}
 
 
 @bp.get("/gate")

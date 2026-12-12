@@ -57,9 +57,15 @@ python -m venv .venv-pc
 
 **3. 连上手机**
 
-插 USB 即可。填 `127.0.0.1:8765` 时工具会自己执行 `adb forward tcp:8765`；
-adb 不可用或没连 USB 时，回落到你填的备用地址（Wi-Fi）。
+两种方式，任选：
 
+- **自动探测**：界面点「探测」，或命令行加 `--discover`。在同一局域网里按
+  **缓存 → UDP 广播 → 扫本机 /24 的 8765** 顺序找 capture 服务，找到就填进服务地址
+  （并写回配置）。换网络 / 搬家后不必记 IP，点一下就重新定位。
+- **手动**：插 USB 填 `127.0.0.1:8765`，工具会自己执行 `adb forward tcp:8765`；
+  adb 不可用时回落到备用地址（Wi-Fi）。
+
+探测只回地址、不带口令，找不到时确认手机连着同一个 Wi-Fi、服务已启动。
 口令在手机的 `data/config.json` 里，填一次就记住了。
 
 ## 用法
@@ -82,8 +88,16 @@ adb 不可用或没连 USB 时，回落到你填的备用地址（Wi-Fi）。
 
 ```bash
 .venv-host/Scripts/python -m pctools.cli --scan          # 只看清单
+.venv-host/Scripts/python -m pctools.cli --discover --scan  # 先探测地址再扫描
 .venv-host/Scripts/python -m pctools.cli --dry --limit 1 # 试算一片
 .venv-host/Scripts/python -m pctools.cli --run           # 全量处理
+```
+
+单独探测（不压缩，只报地址）：
+
+```bash
+python -m pctools.core.discover            # 缓存 → UDP → 扫网段
+python -m pctools.core.discover --no-cache # 忽略缓存，强制重扫
 ```
 
 ## 单片做了什么
@@ -125,6 +139,10 @@ adb 不可用或没连 USB 时，回落到你填的备用地址（Wi-Fi）。
 | `keep_days` | 7 | 本地原件保留天数 |
 | `pause_when_live` | true | 开播时拒绝高 IO 任务 |
 | `check_ssim` | true | 压完做整片 SSIM 比对 |
+
+探测到的地址缓存在 `~/.live-capture-pc/discovered.json`（默认 7 天有效），
+每次先验证再用；换网络后验证失败会自动重扫。UDP 广播可能被 AP 隔离或
+省电策略挡掉，这时会退到扫网段，功能不受影响，只是慢一两秒。
 
 ## 已知边界
 

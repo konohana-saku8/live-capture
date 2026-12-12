@@ -121,6 +121,7 @@ def bootstrap(app: Flask, auto_start: bool = False) -> None:
         r.auto_start_rooms()
     r.dynamics.start()
     r.notifier.start()
+    r.discovery.start()
 
 
 def shutdown(app: Flask) -> None:

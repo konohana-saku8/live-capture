@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .core import api, config, job
+from .core import api, config, discover, job
 
 
 def _fmt_row(part: job.Part) -> str:
@@ -25,6 +25,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pctools",
                                  description="在 PC 上重压录像并回传手机")
     ap.add_argument("--host", default="", help="服务地址，默认读配置")
+    ap.add_argument("--discover", action="store_true",
+                    help="先在局域网探测地址并写回配置（缓存/UDP/扫网段）")
     ap.add_argument("--token", default=None, help="访问口令")
     ap.add_argument("--scan", action="store_true", help="只列出分片")
     ap.add_argument("--dry", action="store_true", help="试算但不压全片")
@@ -35,6 +37,15 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     cfg = config.load()
+    if args.discover and not args.host:
+        print("探测局域网里的 capture 服务…", flush=True)
+        got = discover.discover()
+        if not got:
+            print("没找到；可先用 --host 手动指定")
+            return 1
+        print("找到 %s" % got)
+        cfg["host"] = got.host
+        config.save(cfg)
     host = args.host or str(cfg.get("host") or "")
     token = cfg.get("token") if args.token is None else args.token
     if args.encoder:

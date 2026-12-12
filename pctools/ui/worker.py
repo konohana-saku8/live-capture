@@ -6,7 +6,27 @@ import traceback
 
 from PySide6.QtCore import QThread, Signal
 
-from ..core import api, job
+from ..core import api, discover, job
+
+
+class DiscoverWorker(QThread):
+    """在后台探测局域网里的 capture 服务，不阻塞界面。"""
+
+    found = Signal(str, str)            # host, 来源
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def run(self) -> None:
+        try:
+            self.progress.emit("先在缓存里找…")
+            got = discover.discover()
+        except Exception as exc:                          # noqa: BLE001
+            self.failed.emit(str(exc))
+            return
+        if got:
+            self.found.emit(got.host, got.source)
+        else:
+            self.failed.emit("没找到：确认手机连着同一个 Wi-Fi、服务已启动")
 
 
 class ScanWorker(QThread):

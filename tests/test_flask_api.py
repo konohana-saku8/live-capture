@@ -54,6 +54,11 @@ class FlaskApiTest(unittest.TestCase):
                 data = self.get(path).get_json()
                 self.assertStatus(self.get(path), 200, path)
                 self.assertTrue(data["ok"])
+        # health 要多带身份标识，供局域网探测确认是自己人
+        health = self.get("/api/health").get_json()
+        self.assertEqual(health["app"], "live-capture")
+        self.assertIn("lan_ip", health)
+        self.assertEqual(health["port"], self.rt.port)
 
     def test_readonly_endpoints(self):
         paths = ["/api/status", "/api/dashboard", "/api/rooms", "/api/feed",

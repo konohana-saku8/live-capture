@@ -20,6 +20,7 @@ from store import Store
 import sysinfo
 import raw_fields
 
+from .discovery import Discoverer
 from .scheduler import DynamicScheduler
 from .notifier import NotifierScheduler
 from .settings import (CONTENT_KEYS, Config, LogBuffer, as_int,
@@ -111,6 +112,9 @@ class Runtime:
         self.host = host
         self.port = port
         self.lan_ip = lan_ip()
+        # 局域网发现：广播问一句就回报本机地址，PC 端不用再猜 IP。
+        # 绑定失败只记日志，不影响主服务。
+        self.discovery = Discoverer(port, self.lan_ip)
         self.ws_ok = not bool(WS_IMPORT_ERROR)
         self.fetcher_cls = DynamicsFetcher
         # 存储明细由 Store 在后台算，算完直接补进首页缓存，省得等整体重算
@@ -366,6 +370,7 @@ class Runtime:
                           "自动开始采集 %s：%s" % (room["id"], message))
 
     def shutdown(self) -> None:
+        self.discovery.stop()
         self.notifier.stop()
         self.dynamics.stop()
         self.recordings.stop()

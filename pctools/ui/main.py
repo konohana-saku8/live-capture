@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 from ..core import config, encoder
 from ..core.api import human_size
 from .model import PartsModel
-from .worker import RunWorker, ScanWorker
+from .worker import DiscoverWorker, RunWorker, ScanWorker
 
 # 深色主题下浅色文字要更亮，两套分开
 LOG_COLORS = {
@@ -131,6 +131,7 @@ class MainWindow(QMainWindow):
             btns.addWidget(btn)
         outer.addLayout(btns)
 
+        self.btn_discover.clicked.connect(self._discover)
         self.btn_scan.clicked.connect(self._scan)
         self.btn_estimate.clicked.connect(lambda: self._start(dry=True))
         self.btn_run.clicked.connect(lambda: self._start(dry=False))
@@ -152,6 +153,9 @@ class MainWindow(QMainWindow):
         self.ed_token.setPlaceholderText("手机 data/config.json 里的 token，没设就留空")
         self.ed_fallback = QLineEdit()
         self.ed_fallback.setPlaceholderText("adb 不可用时的 Wi-Fi 地址，例如 192.168.10.107:8765")
+        self.btn_discover = QPushButton("探测")
+        self.btn_discover.setToolTip("在同一个 Wi-Fi 里找手机上的 capture 服务，找到就填进服务地址")
+        self.btn_discover.setFixedWidth(72)
 
         grid.addWidget(QLabel("服务地址"), 0, 0)
         grid.addWidget(self.ed_host, 0, 1)
@@ -159,6 +163,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.ed_token, 0, 3)
         grid.addWidget(QLabel("备用地址"), 1, 0)
         grid.addWidget(self.ed_fallback, 1, 1, 1, 3)
+        grid.addWidget(self.btn_discover, 0, 4, 2, 1)
         grid.setColumnStretch(1, 3)
         grid.setColumnStretch(3, 2)
         return box
@@ -301,6 +306,30 @@ QHeaderView::section {
             self._log("ok", "ffmpeg：%s" % self.ed_ffmpeg.text())
 
     # ------------------------------------------------------------------ 动作
+
+    def _discover(self) -> None:
+        if self._busy():
+            return
+        self.btn_discover.setEnabled(False)
+        self.btn_discover.setText("探测中…")
+        self._log("info", "在局域网里找 capture 服务（缓存 → 广播 → 扫网段）…")
+        self.discover_worker = DiscoverWorker(self)
+        self.discover_worker.found.connect(self._on_discovered)
+        self.discover_worker.failed.connect(self._on_discover_failed)
+        self.discover_worker.finished.connect(self._on_discover_done)
+        self.discover_worker.start()
+
+    def _on_discovered(self, host: str, source: str) -> None:
+        self.ed_host.setText(host)
+        self.ed_host.setStyleSheet("")
+        self._log("ok", "找到 %s（%s），已填入服务地址" % (host, source))
+
+    def _on_discover_failed(self, msg: str) -> None:
+        self._log("warn", msg)
+
+    def _on_discover_done(self) -> None:
+        self.btn_discover.setEnabled(True)
+        self.btn_discover.setText("探测")
 
     def _scan(self) -> None:
         if self._busy():
