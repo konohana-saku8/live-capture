@@ -230,8 +230,9 @@ def main():
     # 缓存写入：解析前落盘，按天分片，每行带时间/房间/cmd/原始报文
     with tempfile.TemporaryDirectory() as td:
         cache = raw_mod.RawCache(td, flush_every=1)
-        cache.write(1795453333, 22748536, "DANMU_MSG", dm_raw)
-        day = time.strftime("%Y-%m-%d", time.localtime(1795453333))
+        now = time.time()
+        cache.write(int(now * 1000), 22748536, "DANMU_MSG", dm_raw)
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
         p = os.path.join(td, "cache", "raw", "raw-%s.jsonl" % day)
         line = json.loads(open(p, encoding="utf-8").read().strip())
         check("原始报文缓存：按天分片且保留完整报文",
@@ -409,9 +410,7 @@ def main():
         check("采集器默认同时采直播间与动态",
               r1["collect_live"] is True and r1["collect_dynamics"] is True and
               r1["live_only"] is False, r1)
-        check("定时抓取默认关闭、默认 08:00",
-              r1["dyn_auto"] is False and r1["dyn_hour"] == 8 and
-              r1["dyn_minute"] == 0, r1)
+        check("动态检查默认关闭", not r1["dyn_poll"] and not r1["dyn_windows"], r1)
         check("按 uid 找采集器", (rooms.find_by_uid(9) or {}).get("id") == 22748536)
         rooms.settings(22748536, {"collect_dynamics": False})
         check("采集器开关可单独关闭",
@@ -867,45 +866,41 @@ def main():
                             st, manager, cfg, logs, rooms=rooms)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         base = "http://127.0.0.1:%s" % srv.server_address[1]
-        nx = srv.dynamics._next_run()
-        check("动态定时器算得出下一个时间点（mktime 要 9 元组）",
-              isinstance(nx, float) and 0 < nx - time.time() <= 86400 + 2,
-              (nx, time.time()))
         pulled = []
         real_pull_one = srv.dynamics.pull_one
         srv.dynamics.pull_one = (lambda mid, reason="手动", limit=20:
                                  pulled.append(mid) or (1, 1))
         try:
-            rooms.settings(22748536, {"dyn_auto": False})
+            rooms.settings(22748536, {"dyn_poll": False})
             srv.dynamics._tick()
             check("定时抓取默认关闭，没开就不拉", not pulled, pulled)
             # 00:00 今天早就过了，且 last_ts 为空 → 该补一次
-            rooms.settings(22748536, {"dyn_auto": True, "dyn_hour": 0,
-                                       "dyn_minute": 0, "dyn_last_ts": 0})
+            rooms.settings(22748536, {"dyn_poll": True, "dyn_last_ts": 0})
             srv.dynamics._tick()
             uid_now = rooms.get(22748536)["uid"]
             check("只拉打开了定时的那一位 up 主", pulled == [uid_now], pulled)
             rooms.settings(22748536, {"dyn_last_ts": int(time.time() * 1000)})
             srv.dynamics._tick()
             check("今天这个时间点拉过就不再重复", len(pulled) == 1, pulled)
-            rooms.settings(22748536, {"dyn_auto": False, "dyn_last_ts": 0})
+            rooms.settings(22748536, {"dyn_poll": False, "dyn_last_ts": 0})
             srv.dynamics._tick()
             check("关掉这一位的定时抓取后不再拉", len(pulled) == 1, pulled)
         finally:
             srv.dynamics.pull_one = real_pull_one
-            rooms.settings(22748536, {"dyn_auto": False, "dyn_last_ts": 0})
+            rooms.settings(22748536, {"dyn_poll": False, "dyn_last_ts": 0})
 
         # 空结果 / 失败都不能写 dyn_last_ts，否则当天不再补抓
         srv.dynamics._fail.clear()
         empty_pulls = []
         outcomes = [(0, 0), (0, 0), (2, 2)]
-        def flaky_pull(mid, reason="手动", limit=20):
+        def flaky_fetch(mid, limit=20):
             empty_pulls.append(mid)
-            return outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
-        srv.dynamics.pull_one = flaky_pull
+            got, _ = outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+            return ([dict(id="f-retry", mid=mid, pub_ts=1)] if got else []), False
+        original_fetcher = srv.dynamics.fetcher_cls
+        srv.dynamics.fetcher_cls = lambda **kw: type("Fetcher", (), {"fetch": staticmethod(flaky_fetch)})()
         try:
-            rooms.settings(22748536, {"dyn_auto": True, "dyn_hour": 0,
-                                       "dyn_minute": 0, "dyn_last_ts": 0})
+            rooms.settings(22748536, {"dyn_poll": True, "dyn_last_ts": 0})
             srv.dynamics._tick()
             check("定时抓取 0 条不写 dyn_last_ts、页面显示失败",
                   rooms.get(22748536)["dyn_last_ts"] == 0 and
@@ -916,7 +911,7 @@ def main():
             check("空结果后退避期内不重复打接口", len(empty_pulls) == 1,
                   empty_pulls)
             # 手动把退避时间推到过去，模拟「过了一会儿」
-            rid = 22748536
+            rid = rooms.get(22748536)["uid"]
             t, delay, streak = srv.dynamics._fail[rid]
             srv.dynamics._fail[rid] = (t - delay - 1, delay, streak)
             srv.dynamics._tick()
@@ -931,9 +926,10 @@ def main():
                   srv.dynamics.last_result["ok"] is True,
                   srv.dynamics.last_result)
         finally:
-            srv.dynamics.pull_one = real_pull_one
+            srv.dynamics.fetcher_cls = original_fetcher
             srv.dynamics._fail.clear()
-            rooms.settings(22748536, {"dyn_auto": False, "dyn_last_ts": 0})
+            srv.store.delete_dynamic("f-retry")
+            rooms.settings(22748536, {"dyn_poll": False, "dyn_last_ts": 0})
 
         # 调度器把当前启用账号的 cookie 注入抓取器；匿名时传空 dict
         acct_csv = "\n".join([
@@ -1015,14 +1011,9 @@ def main():
                   ("face", "uname", "uid", "live_time", "params", "live_stats",
                    "collect_live", "collect_dynamics", "live_only", "waiting",
                    "dyns")))
-        check("采集器列表带采集目标摘要：最近开播 / 动态定时 / 上次拉取",
-              all(k in j["items"][0] for k in
-                  ("last_live_at", "dyn_last_at", "dyn_schedule", "dyn_auto")) and
+        check("采集器列表带最近开播与下次动态检查",
               j["items"][0]["last_live_at"] >= 1794600000000 and
-              isinstance(j["items"][0]["dyn_schedule"], str) and
-              ":" in j["items"][0]["dyn_schedule"],
-              {k: j["items"][0].get(k) for k in
-               ("last_live_at", "dyn_last_at", "dyn_schedule")})
+              "dyn_next_ts" in j["items"][0] and "dyn_last_at" in j["items"][0])
         check("开播中的房间有本场统计",
               j["items"][0]["live_stats"] is not None and
               j["items"][0]["live_stats"]["since"] == 1794600000000,
@@ -1056,7 +1047,7 @@ def main():
         jd = json.loads(raw)
         check("动态接口返回列表与定时配置",
               status == 200 and "items" in jd and "status" in jd and
-              "dyn_hour" in jd["config"] and "dyn_minute" in jd["config"])
+              "dyn_poll" in jd["config"])
         srv.store.upsert_dynamics([
             {"id": "api-%d" % i, "mid": 4242, "pub_ts": now // 1000 - i,
              "type": "DYNAMIC_TYPE_WORD", "text": "接口动态 %d" % i,
@@ -1076,21 +1067,13 @@ def main():
         check("动态翻译写入接口", status == 200 and
               json.loads(raw)["ok"] is True)
         status, raw = post("/api/dynamics/config",
-                           {"room_id": 22748536, "dyn_auto": True,
-                            "dyn_hour": 9, "dyn_minute": 25})
+                           {"room_id": 22748536, "dyn_poll": True})
         jc = json.loads(raw)
-        check("定时抓取按 up 主保存、精确到分钟",
-              status == 200 and jc["config"]["dyn_hour"] == 9 and
-              jc["config"]["dyn_minute"] == 25 and
-              rooms.get(22748536)["dyn_auto"] is True and
-              rooms.get(22748536)["dyn_minute"] == 25 and
-              rooms.get(1001)["dyn_auto"] is False, jc.get("config"))
-        check("定时抓取默认关闭（另一位 up 主没被顺带打开）",
-              rooms.get(1001)["dyn_auto"] is False and
-              rooms.get(1001)["dyn_hour"] == 8)
+        check("全天检查按房间保存", status == 200 and jc["config"]["dyn_poll"] and
+              rooms.get(22748536)["dyn_poll"] and not rooms.get(1001)["dyn_poll"])
         status, raw = post("/api/dynamics/config",
                            {"room_id": 22748536, "collect_dynamics": False,
-                            "dyn_auto": True})
+                            "dyn_poll": True})
         jd = json.loads(raw)
         check("动态开关随定时一起保存（同一接口）",
               status == 200 and
@@ -1098,10 +1081,10 @@ def main():
               jd["config"]["collect_dynamics"] is False)
         rooms.settings(22748536, {"collect_dynamics": True})
         status, raw = post("/api/dynamics/config",
-                           {"dyn_auto": True, "dyn_hour": 9})
+                           {"dyn_poll": True})
         check("不带 room_id 的定时设置被拒（必须指明是哪位 up 主）",
               status == 400)
-        rooms.settings(22748536, {"dyn_auto": False})
+        rooms.settings(22748536, {"dyn_poll": False})
         status, raw = get("/api/dynamics?mid=9")
         check("动态接口按 up 主 uid 过滤",
               status == 200 and json.loads(raw)["total"] == 1)
@@ -1132,11 +1115,6 @@ def main():
         check("没有采集器时用 dyn_mid 兜底", sched.targets() == [555])
         rooms.settings(22748536, {"collect_dynamics": True})
         cfg.save({"dyn_mid": 0})
-        rooms.settings(22748536, {"dyn_hour": 7, "dyn_minute": 45})
-        check("定时时间按 up 主保存到分钟",
-              rooms.get(22748536)["dyn_hour"] == 7 and
-              rooms.get(22748536)["dyn_minute"] == 45 and
-              rooms.get(1001)["dyn_hour"] == 8)
         status, raw = get("/api/feed?room_id=22748536&types=danmaku,sc")
         j = json.loads(raw)
         check("内容接口按房间返回分栏",
@@ -1596,7 +1574,7 @@ def main():
         check("采集器清单列出采集目标：谁的动态/定时何时/累计多少 + 开播次数/最近开播",
               all(k in page for k in ("collector-list", "collector-add",
                                       'class="goal live"', 'class="goal dyn"',
-                                      "last_live_at", "dyn_schedule",
+                                      "last_live_at", "dyn_next_ts",
                                       "dyn_last_at", "采集中",
                                       "累计开播")))
         check("采集器可勾「只在开播时采集」，采集中也显示等开播",
@@ -1641,8 +1619,7 @@ def main():
               all(k in page for k in ("dynList", "renderDynamics", "loadDynamics",
                                       "fetchDynamics", "dynDayKey", "dyn-trans",
                                       "/api/dynamics", "/api/dynamics/fetch",
-                                      "/api/dynamics/trans", "dynAuto", "dynHour",
-                                      "dynMinute")) and
+                                      "/api/dynamics/trans", "dynPoll")) and
               'id="page-dynamics"' not in page)
         check("弹幕按时间正序展示，越上方越早，往前翻页走服务端游标",
               "rows.map(function(r){return feedRow(k,r)}).join('')" in page and

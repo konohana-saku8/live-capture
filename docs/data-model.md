@@ -50,5 +50,5 @@ SQLite 单文件：`data/capture.db`（另有 WAL）。表结构变更**必须**
 
 - `collect_live` / `collect_dynamics` / `live_only`（`COLLECT_KEYS`，默认 True/True/False）
 - `params{}`：采集参数按 up 主覆盖全局；`auto_record` 开启后开播自动录 FLV（默认 False），`record_qn` 选清晰度（80/150/250/400/10000，默认 250=720P；实际值看 `actual_qn`）。内容开关：`record_danmaku` / `record_sc` / `record_events`（总开关），事件细类 `record_guard`（上舰）、`record_gift`（礼物/投喂）、`record_red_pocket`（红包）、`record_enter`（入场，默认 False）、`record_interact`（关注/分享等）。`/api/rooms` 返回的是全局默认与该采集器覆盖合并后的有效值。
-- `dyn_auto` / `dyn_hour` / `dyn_minute` / `dyn_last_ts`（`SCHED_KEYS`，定时抓取**默认关闭**、08:00）
+- `dyn_poll`、`dyn_interval`、`dyn_windows` 设置全天检查和检查时段，`dyn_last_ts` 记录上次成功时间。
 - 资料：`label/uname/face/room_id/live_time` 等（添加时自动拉取，refresh 更新）

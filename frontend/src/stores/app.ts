@@ -267,12 +267,10 @@ export async function fetchDynamics() {
 }
 
 export async function saveDynConfig(room: Room, collectDyn: boolean,
-                                    dynAuto: boolean, hour: number, minute: number,
-                                    notifyDyn = true) {
+                                    plan: Pick<Room, 'dyn_poll' | 'dyn_interval' | 'dyn_windows' | 'notify_dynamic'>) {
   const j = await postJson('/api/dynamics/config', {
     room_id: room.id, collect_dynamics: collectDyn,
-    dyn_auto: dynAuto, dyn_hour: hour, dyn_minute: minute,
-    notify_dynamic: notifyDyn,
+    ...plan,
   })
   if (state.dyn) state.dyn.config = j.config
   if (j.rooms) setBadgeRooms(j.rooms)

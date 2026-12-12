@@ -22,15 +22,24 @@ def _fmt_row(part: job.Part) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except api.ApiError as exc:
+        print("服务请求失败：%s" % exc, file=sys.stderr)
+        return 1
+
+
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pctools",
                                  description="在 PC 上重压录像并回传手机")
     ap.add_argument("--host", default="", help="服务地址，默认读配置")
     ap.add_argument("--discover", action="store_true",
                     help="先在局域网探测地址并写回配置（缓存/UDP/扫网段）")
     ap.add_argument("--token", default=None, help="访问口令")
-    ap.add_argument("--scan", action="store_true", help="只列出分片")
-    ap.add_argument("--dry", action="store_true", help="试算但不压全片")
-    ap.add_argument("--run", action="store_true", help="执行压缩并回传")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--scan", action="store_true", help="只列出分片")
+    mode.add_argument("--dry", action="store_true", help="只下载和试算")
+    mode.add_argument("--run", action="store_true", help="执行压缩并回传")
     ap.add_argument("--limit", type=int, default=0, help="最多处理几片")
     ap.add_argument("--rec", type=int, default=0, help="只处理这一场录像")
     ap.add_argument("--encoder", default="", help="nvenc/qsv/amf/x264")
@@ -98,15 +107,27 @@ def main(argv: list[str] | None = None) -> int:
     saved = 0
     for i, part in enumerate(todo, 1):
         print("\n[%d/%d] %s" % (i, len(todo), part.title))
-        session.run(part, on_step=lambda p, name, r: print(
-            "  %s %s" % (name, "" if r < 0 else "%d%%" % (r * 100)), end="\r"))
+        if cfg.get("pause_when_live") and client.live()[0]:
+            print("检测到开播，剩余分片待下次处理")
+            return 3
+        last_stage = ""
+        def show_step(_part, name, ratio):
+            nonlocal last_stage
+            if sys.stdout.isatty():
+                print("  %s %s" % (name, "" if ratio < 0 else "%d%%" % (ratio * 100)),
+                      end="\r", flush=True)
+            elif last_stage != name:
+                print("  " + name, flush=True)
+            last_stage = name
+        session.run(part, dry=args.dry, on_step=show_step)
         print(_fmt_row(part))
         saved += part.saved
         if session.stopped:
             break
     print("\n合计省下 %.1f MB" % (saved / 1048576.0))
-    session.prune_archive()
-    return 0
+    if not args.dry:
+        session.prune_archive()
+    return int(any(p.status in ("failed", "stopped") for p in todo))
 
 
 if __name__ == "__main__":

@@ -34,11 +34,8 @@ const groups = computed(() => {
 const infoText = computed(() => {
   if (testSource.value) return '共 0 条'
   const c = cfg.value
-  const hh = ('0' + (c?.dyn_hour ?? 8)).slice(-2)
-  const mm = ('0' + (c?.dyn_minute ?? 0)).slice(-2)
   return '共 ' + total.value + ' 条 · ' +
-    (c?.dyn_last_ts ? '上次拉取 ' + fmt(c.dyn_last_ts) : '还没拉过') +
-    (c?.dyn_auto ? ' · 每天 ' + hh + ':' + mm + ' 定时抓取' : ' · 定时抓取已关')
+    (c?.dyn_last_ts ? '上次拉取 ' + fmt(c.dyn_last_ts) : '还没拉过')
 })
 
 const dirty = computed(() => {
@@ -144,7 +141,7 @@ function jumpUrl(url?: string) {
 
       <div class="hint" :class="state.hints.dyn.kind">{{ state.hints.dyn.msg }}</div>
       <div class="hint">
-        按天展示这位 up 主的 B 站动态，可随时添加或修改译文。每天定时拉取的开关与时间请在「采集器」页设置。
+        按天展示这位 up 主的 B 站动态，可随时添加或修改译文。动态检查计划请在「采集器」页设置。
       </div>
     </template>
 

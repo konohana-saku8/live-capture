@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import sys
 import tempfile
 import unittest
@@ -162,6 +163,34 @@ class RecodeApiTest(unittest.TestCase):
     def test_commit_without_data(self):
         r = self.commit()
         self.assertEqual(r.status_code, 409)
+
+    def test_corrupt_resume_cannot_replace_source(self):
+        self.upload(b"B" * 700, 0)
+        path = "/api/recordings/%d/parts/0" % self.rec_id
+        info = self.client.get(path + "/incoming?checksum=1").get_json()
+        self.assertEqual(info["sha256"], hashlib.sha256(b"B" * 700).hexdigest())
+        res = self.client.post(path + "/commit", headers={
+            "X-Content-SHA256": hashlib.sha256(b"A" * 700).hexdigest()})
+        self.assertEqual(res.status_code, 422)
+        self.assertEqual(os.path.getsize(self.part_path), 4096)
+
+    def test_commit_rejects_changed_source(self):
+        self.upload(b"N" * 2000, 0)
+        res = self.client.post("/api/recordings/%d/parts/0/commit" % self.rec_id,
+                               headers={"If-Match": '"older-revision"'})
+        self.assertEqual(res.status_code, 412)
+        self.assertEqual(os.path.getsize(self.part_path), 4096)
+
+    def test_failed_database_update_restores_source(self):
+        self.upload(b"N" * 2000, 0)
+        with mock.patch.object(api_mod, "_probe_video", return_value=PROBE_OK), \
+             mock.patch.object(self.store, "update_recording", side_effect=OSError("disk")):
+            try:
+                self.commit()
+            except OSError:
+                pass
+        with open(self.part_path, "rb") as fh:
+            self.assertEqual(fh.read(), b"O" * 4096)
 
     def test_commit_fails_when_probe_unavailable(self):
         self.upload(b"N" * 2000, 0)

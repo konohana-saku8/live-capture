@@ -4,7 +4,7 @@ from __future__ import annotations
 from flask import Blueprint
 
 from capture import fetch_room_brief, fetch_room_by_uid
-from rooms import NOTIFY_KEYS, PARAM_KEYS
+from rooms import NOTIFY_KEYS, PARAM_KEYS, validate_live_windows
 
 from ..http import ApiError, body, int_in, ok
 from ..settings import BOOL_KEYS, INT_BOUNDS, as_int
@@ -76,19 +76,37 @@ def save_settings():
 
     clean = {}
     for key, value in params.items():
+        if key in ("feishu_webhook", "feishu_secret"):
+            if not isinstance(value, str):
+                raise ApiError("飞书渠道参数必须是字符串")
+            value = value.strip()
+            if key == "feishu_webhook" and value and not value.startswith(
+                    "https://open.feishu.cn/open-apis/bot/v2/hook/"):
+                raise ApiError("请输入飞书自定义机器人的 HTTPS Webhook")
+            clean[key] = value
+            continue
+        if key == "live_interval":
+            if type(value) is not int or (value != 0 and not 20 <= value <= 3600):
+                raise ApiError("全天检测间隔须为 20–3600 秒，或填 0 跟随全局")
+            clean[key] = value
+            continue
+        if key in ("live_windows_enabled", "live_outside_windows", "live_poll"):
+            if type(value) is not bool:
+                raise ApiError("开播时段开关必须是布尔值")
+            clean[key] = value
+            continue
+        if key == "live_windows":
+            try:
+                clean[key] = validate_live_windows(value)
+            except ValueError as exc:
+                raise ApiError(str(exc))
+            continue
         if key in ("collect_live", "collect_dynamics", "live_only"):
             clean[key] = bool(value)
             continue
         # 推送开关也按 up 主存，和定时抓取一样走这个接口
         if key in NOTIFY_KEYS:
             clean[key] = bool(value)
-            continue
-        # 定时抓取也按 up 主存，走同一个接口
-        if key == "dyn_auto":
-            clean[key] = bool(value)
-            continue
-        if key in ("dyn_hour", "dyn_minute"):
-            clean[key] = int_in(value, key, 0, 23 if key == "dyn_hour" else 59)
             continue
         if key not in PARAM_KEYS:
             continue

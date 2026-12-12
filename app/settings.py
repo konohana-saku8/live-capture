@@ -37,14 +37,11 @@ DEFAULTS: dict[str, Any] = {
     "auto_start": True,
     "dyn_mid": 0,                  # 旧版全局动态 uid，仅在没有采集器时兜底
     "keep_flv": True,              # 合并稳定前保留 FLV 原片作兜底
-    # 飞书自定义机器人：webhook 为空 = 不推送
-    "feishu_webhook": "",
-    "feishu_secret": "",           # 机器人开了「签名校验」时填，否则留空
     "notify_live_seconds": 60,     # 开播探测间隔
     "notify_dyn_seconds": 300,     # 动态轮询间隔
 }
 
-SECRET_KEYS = ("token", "feishu_webhook", "feishu_secret")
+SECRET_KEYS = ("token",)
 BOOL_KEYS = ("record_danmaku", "record_sc", "record_events", "record_guard",
              "record_gift", "record_red_pocket", "record_enter",
              "record_interact", "auto_record", "auto_start", "keep_flv")
@@ -133,7 +130,7 @@ class Config:
                 if not low <= num <= high:
                     raise ValueError("%s 需要在 %s–%s 之间" % (key, low, high))
                 clean[key] = num
-            elif key in ("host", "token", "feishu_webhook", "feishu_secret"):
+            elif key in ("host", "token"):
                 clean[key] = str(value).strip()
             else:
                 clean[key] = value

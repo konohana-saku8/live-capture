@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import functools
 import os
 import shutil
 import subprocess
@@ -28,7 +30,9 @@ _QNS = (80, 150, 250, 400, 10000)
 @bp.get("/recordings")
 def recordings():
     r = rt()
-    rid = int_arg("room_id") or r.first_room_id()
+    rid = int_arg("room_id")
+    if not rid and arg("scope") != "all":
+        rid = r.first_room_id()
     since = arg("from") or None
     until = arg("to") or None
     state = arg("state") or None
@@ -235,6 +239,17 @@ def _file_bytes(path):
         return 0
 
 
+_recode_lock = threading.Lock()
+
+
+def _serialize_recode(func):
+    @functools.wraps(func)
+    def wrapped(*args, **kwargs):
+        with _recode_lock:
+            return func(*args, **kwargs)
+    return wrapped
+
+
 def _recode_part(rec, idx):
     """取出可替换的分片，返回 ``(part, target, incoming)``。"""
     parts = rec.get("mp4_parts") or []
@@ -249,6 +264,15 @@ def _recode_part(rec, idx):
         target = rt().recordings.abs(part.get("path") or "")
     except ValueError:
         raise ApiError("录像路径不合法", 400)
+    backup = target + ".pre-recode"
+    if os.path.exists(backup) and request.method == "POST":
+        # 上次进程若在文件替换与数据库提交之间退出，以数据库登记大小恢复。
+        if _file_bytes(target) == as_int(part.get("bytes")):
+            os.remove(backup)
+        elif _file_bytes(backup) == as_int(part.get("bytes")):
+            os.replace(backup, target)
+        else:
+            raise ApiError("分片与备份均与登记大小不符", 409)
     if _file_bytes(target) <= 0:
         raise ApiError("原分片文件不存在", 404)
     return part, target, target + ".incoming"
@@ -292,6 +316,7 @@ def _probe_video(path):
 
 
 @bp.post("/recordings/<int:rec_id>/parts/<int:idx>/upload")
+@_serialize_recode
 def recording_part_upload(rec_id: int, idx: int):
     """追加一段字节；``X-Chunk-Offset`` 必须与服务端已有大小一致。"""
     try:
@@ -341,6 +366,7 @@ def recording_part_upload(rec_id: int, idx: int):
 
 
 @bp.post("/recordings/<int:rec_id>/parts/<int:idx>/commit")
+@_serialize_recode
 def recording_part_commit(rec_id: int, idx: int):
     """校验 incoming 后原子替换，并回写分片体积/时长。"""
     r = rt()
@@ -348,6 +374,16 @@ def recording_part_commit(rec_id: int, idx: int):
     if not rec:
         raise ApiError("录像不存在", 404)
     part, target, incoming = _recode_part(rec, idx)
+    if request.if_match:
+        current = send_file(target, conditional=False)
+        try:
+            tag, _ = current.get_etag()
+            if not request.if_match.contains(tag):
+                raise ApiError("源分片已变化，请重新扫描", 412)
+        finally:
+            current.close()
+    if request.headers.get("X-Content-SHA256") and part.get("recompressed_at"):
+        raise ApiError("此分片已压缩，请刷新清单", 409)
 
     size = _file_bytes(incoming)
     if size <= 0:
@@ -356,6 +392,11 @@ def recording_part_commit(rec_id: int, idx: int):
     if expect > 0 and expect != size:
         raise ApiError("收到 %d 字节，与声明的 %d 不一致" % (size, expect), 409)
 
+    digest = request.headers.get("X-Content-SHA256")
+    if digest:
+        with open(incoming, "rb") as fh:
+            if hashlib.file_digest(fh, "sha256").hexdigest() != digest:
+                raise ApiError("分块内容与待上传文件不一致，请重新上传", 422)
     info = _probe_video(incoming)
     if not info or info["duration_ms"] <= 0:
         raise ApiError("ffprobe 读不出这个文件（未装 ffprobe 或文件损坏）", 400)
@@ -367,19 +408,28 @@ def recording_part_commit(rec_id: int, idx: int):
                        "弹幕轴会错位，已拒绝替换" %
                        (info["duration_ms"], want, _RECODE_DRIFT_MS), 400)
 
-    try:
-        os.replace(incoming, target)
-    except OSError as exc:
-        raise ApiError("替换失败：%s" % exc, 500)
-
     parts = [dict(p) for p in (rec.get("mp4_parts") or [])]
     before = as_int(parts[idx].get("bytes"))
     parts[idx].update({"bytes": size, "duration_ms": info["duration_ms"],
                        "recompressed_at": int(time.time() * 1000)})
     total_bytes = sum(as_int(p.get("bytes")) for p in parts)
     total_ms = sum(as_int(p.get("duration_ms")) for p in parts)
-    r.recordings.store.update_recording(
-        rec_id, mp4_parts=parts, bytes=total_bytes, duration_ms=total_ms)
+    backup = target + ".pre-recode"
+    try:
+        try:
+            os.link(target, backup)
+        except (AttributeError, OSError):
+            shutil.copyfile(target, backup)
+    except OSError as exc:
+        raise ApiError("无法保留替换前的分片：%s" % exc, 500)
+    os.replace(incoming, target)
+    try:
+        r.recordings.store.update_recording(
+            rec_id, mp4_parts=parts, bytes=total_bytes, duration_ms=total_ms)
+    except Exception:
+        os.replace(backup, target)
+        raise
+    os.remove(backup)
     r.invalidate_dashboard()
     r.logs.add("info", "[录像 %s] 第 %d 片已替换：%.1f MB → %.1f MB（%s）" %
                (rec_id, idx + 1, before / 1048576.0, size / 1048576.0,
@@ -389,6 +439,7 @@ def recording_part_commit(rec_id: int, idx: int):
 
 
 @bp.post("/recordings/<int:rec_id>/parts/<int:idx>/abort")
+@_serialize_recode
 def recording_part_abort(rec_id: int, idx: int):
     """丢掉未完成的 incoming，原分片不动。"""
     rec = rt().recordings.get(rec_id)
@@ -410,6 +461,11 @@ def recording_part_incoming(rec_id: int, idx: int):
     if not rec:
         raise ApiError("录像不存在", 404)
     part, target, incoming = _recode_part(rec, idx)
-    return {"ok": True, "offset": _file_bytes(incoming),
+    offset = _file_bytes(incoming)
+    prefix_hash = ""
+    if offset and request.args.get("checksum") == "1":
+        with open(incoming, "rb") as fh:
+            prefix_hash = hashlib.file_digest(fh, "sha256").hexdigest()
+    return {"ok": True, "offset": offset, "sha256": prefix_hash,
             "target_bytes": _file_bytes(target),
             "duration_ms": as_int(part.get("duration_ms"))}

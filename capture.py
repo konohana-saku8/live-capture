@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-from rooms import PARAM_KEYS, is_test_room
+from rooms import PARAM_KEYS, is_test_room, live_probe_interval
 from recorder import LiveRecorder
 from recordings import RecordingService
 from raw_fields import RawCache
@@ -482,8 +482,44 @@ class BiliApi:
         return token, hosts
 
     def get_play_urls(self, room_id, qn=10000):
-        """取当前直播的 FLV 地址与实际清晰度（按顺序尝试，第一个能连上就录）。"""
+        """返回同一档 AVC/FLV 的 CDN 地址，以及平台确认的档位（0 表示未知）。"""
         self.ensure_cookies()
+        query = self.sign({"room_id": room_id, "qn": qn, "platform": "web",
+                           "protocol": "0", "format": "0", "codec": "0",
+                           "ptype": 8})
+        url = ("https://api.live.bilibili.com/xlive/web-room/v2/index/"
+               "getRoomPlayInfo?" + query)
+        try:
+            data = self._get_json(url)
+        except (OSError, ValueError):
+            data = {}
+        if data.get("code") == 0:
+            info = (data.get("data") or {}).get("playurl_info") or {}
+            streams = (info.get("playurl") or {}).get("stream") or []
+            by_qn = {}
+            for stream in streams:
+                if stream.get("protocol_name") != "http_stream":
+                    continue
+                for fmt in stream.get("format") or []:
+                    if fmt.get("format_name") != "flv":
+                        continue
+                    for codec in fmt.get("codec") or []:
+                        base = codec.get("base_url")
+                        if codec.get("codec_name") != "avc" or not base:
+                            continue
+                        actual = _as_int(codec.get("current_qn"))
+                        for node in codec.get("url_info") or []:
+                            if node.get("host"):
+                                by_qn.setdefault(actual, []).append(
+                                    node["host"] + base + (node.get("extra") or ""))
+            if by_qn:
+                requested = _as_int(qn)
+                # 优先目标档，其次取不超过目标的最高档，再取可用的最低档。
+                lower = [n for n in by_qn if 0 < n <= requested]
+                actual = max(lower) if lower else min((n for n in by_qn if n), default=0)
+                return by_qn[actual], actual
+
+        # 新接口暂不可用或没有可录的 FLV，沿用旧接口保住录制。
         query = self.sign({"cid": room_id, "qn": qn, "platform": "web",
                            "web_location": "444.8"})
         url = ("https://api.live.bilibili.com/room/v1/Room/playUrl?" + query)
@@ -497,7 +533,7 @@ class BiliApi:
                 if isinstance(item, dict) and item.get("url")]
         if not urls:
             raise RuntimeError("playUrl 返回空直播流")
-        return urls, _as_int(payload.get("current_qn")) or _as_int(qn)
+        return urls, _as_int(payload.get("current_qn"))
 
     @staticmethod
     def websocket_urls(host_list):
@@ -743,6 +779,41 @@ def blank_state():
             "counts": {k: 0 for k in COUNT_KEYS}}
 
 
+class LiveChecks:
+    """Both consumers use the same room snapshot and serialize refreshes per room."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.room_locks = {}
+        self.results = {}
+
+    def read(self, room, interval, fetch):
+        with self.lock:
+            room_lock = self.room_locks.setdefault(room, threading.Lock())
+        with room_lock:
+            previous = self.results.get(room)
+            if previous and time.monotonic() - previous[0] < interval:
+                checked, info, error = previous
+                if error:
+                    raise RuntimeError(error)
+                return checked, info
+            try:
+                info = fetch(room)
+            except Exception as exc:
+                self.results[room] = (time.monotonic(), None, str(exc) or type(exc).__name__)
+                raise
+            checked = time.monotonic()
+            self.results[room] = (checked, info, None)
+            return checked, info
+
+    def invalidate(self, room):
+        with self.lock:
+            room_lock = self.room_locks.get(room)
+        if room_lock:
+            with room_lock:
+                self.results.pop(room, None)
+
+
 class RoomWorker:
     """One room's websocket loop, state and write buffer."""
 
@@ -866,15 +937,44 @@ class RoomWorker:
         self._set(live_only=live_only)
         self.run_id = self.store.start_run(room, cfg)
         backoff = 1.0
+        last_idle_probe = None
+        active_start = 0
         try:
             while not self._stop.is_set():
                 try:
+                    settings = self._window_settings()
+                    scheduled = settings.get("live_windows_enabled") or settings.get("live_poll") is False
+                    checks = self.manager.live_checks
+                    default = (self.manager.config_getter().get("notify_live_seconds", 60)
+                               if checks else WATCH_INTERVAL)
+                    interval = live_probe_interval(settings, default)
+                    continuing = bool(active_start and self.state.get("live_status") == 1)
+                    if not continuing:
+                        if interval is None:
+                            last_idle_probe = None
+                            if not self.state.get("waiting"):
+                                self._wait_for_live()
+                            await self._sleep(1)
+                            continue
+                        if last_idle_probe is not None:
+                            remaining = last_idle_probe + interval - time.monotonic()
+                            if remaining > 0:
+                                await self._sleep(min(1, remaining))
+                                continue
                     known = True
                     try:
-                        info = await asyncio.to_thread(api.resolve_room, room)
+                        if checks:
+                            checked, info = await asyncio.to_thread(
+                                checks.read, room, 0 if continuing else interval, api.resolve_room)
+                        else:
+                            info = await asyncio.to_thread(api.resolve_room, room)
+                            checked = time.monotonic()
                     except Exception as exc:
+                        if continuing and scheduled:
+                            raise
                         info = {"real_room_id": room, "title": "", "uname": "",
                                 "live_status": 0, "online": 0}
+                        checked = time.monotonic()
                         known = False
                         self._set(warning="房间信息获取失败，直接用输入房间号：%s" % exc)
                     self._set(real_room_id=info["real_room_id"],
@@ -890,13 +990,18 @@ class RoomWorker:
                     # （_serve 第一圈就会断开），只会补记出幻影「开播」。
                     live_on = (info.get("live_status") == 1 and
                                _as_int(info.get("live_time")) > 0)
+                    if interval is None and info.get("live_time") != active_start:
+                        live_on = False
                     if live_on:
+                        active_start = info["live_time"]
+                        last_idle_probe = None
                         self._start_recording()
                     else:
+                        active_start = 0
                         self._stop_recording("未开播")
-                    if live_only and not live_on:
+                    if (live_only or scheduled) and not live_on:
+                        last_idle_probe = checked
                         self._wait_for_live()
-                        await self._sleep(WATCH_INTERVAL)
                         continue
                     token, hosts = await asyncio.to_thread(
                         api.get_danmu_info, info["real_room_id"])
@@ -905,7 +1010,7 @@ class RoomWorker:
                                              token, urls, cfg)
                     backoff = 1.0
                     self._set(last_error="", waiting=False)
-                    if live_only:
+                    if live_only or scheduled:
                         self._note_live_start(info)
                     await self._serve(ws, info["real_room_id"], self.run_id, cfg)
                 except Exception as exc:
@@ -922,6 +1027,10 @@ class RoomWorker:
             if self.run_id:
                 self.store.end_run(self.run_id)
 
+    def _window_settings(self):
+        rooms = self.manager.rooms
+        return (rooms.get(self.room_id) or {}) if rooms else {}
+
     def _wait_for_live(self):
         """没开播：状态标成「等待开播」，由外层循环隔一会儿再探一次。"""
         self._stop_recording("等待开播")
@@ -930,8 +1039,7 @@ class RoomWorker:
             self.state["waiting"] = True
             self.state["live_status"] = 0
         if not was_waiting:
-            self.log("info", self.tag + "未开播，等开播后再连（每 %d 秒探一次）" %
-                     WATCH_INTERVAL)
+            self.log("info", self.tag + "等待开播检测")
 
     def _note_live_start(self, info):
         """只在开播时采集：连上时按开播时间补一条「开播」记录。
@@ -1018,9 +1126,11 @@ class RoomWorker:
         try:
             while not self._stop.is_set():
                 # 只在开播时采集：收到下播就断开，回去等下一场
-                if live_only and not self.state.get("live_status"):
-                    self.log("info", self.tag + "已下播，断开连接等下一场")
-                    break
+                if self.state.get("live_status") != 1:
+                    settings = self._window_settings()
+                    if live_only or settings.get("live_windows_enabled") or settings.get("live_poll") is False:
+                        self.log("info", self.tag + "已下播，断开连接等下一场")
+                        break
                 try:
                     # 1 秒一醒：停止采集时不用等满一个长 recv 超时
                     raw = await asyncio.wait_for(ws.recv(), timeout=1)
@@ -1196,6 +1306,11 @@ class RoomWorker:
 
         # 开播 / 下播：区分「未开播期间」与「本场直播」的数据边界
         if cmd == "LIVE":
+            if self.state.get("live_status") != 1 and live_probe_interval(
+                    self._window_settings(), WATCH_INTERVAL) is None:
+                return
+            if self.manager.live_checks:
+                self.manager.live_checks.invalidate(self.room_id)
             self._set(live_status=1, live_started_at=now, waiting=False)
             self._start_recording()
             self.log("info", self.tag + "开播了")
@@ -1213,6 +1328,8 @@ class RoomWorker:
             self._publish("events", [row])
             return
         if cmd == "PREPARING":
+            if self.manager.live_checks:
+                self.manager.live_checks.invalidate(self.room_id)
             self._set(live_status=0)
             self._stop_recording("下播")
             self.log("info", self.tag + "下播了")
@@ -1252,9 +1369,10 @@ class CaptureManager:
     """Multi-room capture manager: one RoomWorker per room, HTTP reads state."""
 
     def __init__(self, store, config_getter, log_fn, accounts=None, rooms=None,
-                 publish=None, recordings=None):
+                 publish=None, recordings=None, live_checks=None):
         self.store = store
         self.config_getter = config_getter
+        self.live_checks = live_checks
         self.log = log_fn
         self.accounts = accounts
         self.rooms = rooms

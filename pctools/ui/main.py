@@ -536,7 +536,9 @@ QHeaderView::section {
                 event.ignore()
                 return
             self.run_worker.stop()
-            self.run_worker.wait(15000)
+            if not self.run_worker.wait(15000):
+                event.ignore()
+                return
         self._save_cfg()
         event.accept()
 

@@ -56,8 +56,8 @@ class TestSourceRoom(unittest.TestCase):
             probed.append(rid)
             return {"live_status": 0, "live_time": 0}
 
-        rooms = [{"id": 999999999, "uid": 0, "notify_live": True},
-                 {"id": 22748536, "uid": 2094031249, "notify_live": True}]
+        rooms = [{"id": 999999999, "uid": 0, "feishu_webhook_set": True, "notify_live": True},
+                 {"id": 22748536, "uid": 2094031249, "feishu_webhook_set": True, "notify_live": True}]
         with tempfile.TemporaryDirectory() as tmp:
             sent = _notifier(tmp, rooms, probe).check_live()
         self.assertEqual(sent, 0)
@@ -71,7 +71,7 @@ class TestSourceRoom(unittest.TestCase):
             probed.append(rid)
             return {"live_status": 0, "live_time": 0}
 
-        rooms = [{"id": 999999999, "uid": 0, "notify_live": False}]
+        rooms = [{"id": 999999999, "uid": 0, "feishu_webhook_set": True, "notify_live": False}]
         with tempfile.TemporaryDirectory() as tmp:
             _notifier(tmp, rooms, probe).check_live()
         self.assertEqual(probed, [])

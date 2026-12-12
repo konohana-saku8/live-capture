@@ -1,15 +1,13 @@
 # -*- coding: utf-8 -*-
 """开播 / 新动态的推送定时器。
 
-和 `DynamicScheduler`（按 up 主每天定时抓一次动态）分开：那一个是**采集**，
-只在你设定的时间点拉一次；这里是**通知**，按分钟级轮询，发现状态变化就推
-飞书。两者共用 `DynamicsFetcher` / `store.upsert_dynamics`，不会重复入库。
+动态抓取统一由 DynamicScheduler 执行，通知线程只投递已持久化的待发送项。
 
 判重口径（重启不重复推送）：
 
 - 开播看 `live_time`（本场开播时间戳）。它在 B 站是「这一场」的唯一标识，
   同一场里反复轮询不会重复；下播再开播会换新值，才会再推一次。
-- 动态看 `pub_ts`。只推比上次已推最大时间更新的条目。
+- 动态按房间和动态 ID 去重，发送成功再确认。
 
 第一次看到某位 up 主时只记基线、不推送——否则服务一启动就会把当前正在播
 的场次和历史动态全推一遍。
@@ -24,7 +22,7 @@ from typing import Any, Callable
 
 import notify
 
-from rooms import is_test_room
+from rooms import is_test_room, live_probe_interval
 
 from .settings import as_int
 
@@ -33,7 +31,7 @@ class NotifierScheduler:
     def __init__(self, store, config, logs, rooms, data_dir: str,
                  dynamics=None, accounts=None,
                  live_probe: Callable[[int], dict] | None = None,
-                 urlopen=None):
+                 urlopen=None, live_checks=None):
         self.store = store
         self.config = config
         self.logs = logs
@@ -44,6 +42,7 @@ class NotifierScheduler:
         self.urlopen = urlopen
         # 共用一份 BiliApi：cookie 播种和 WBI key 都有缓存，每秒级轮询不必重建
         self._api = None
+        self.live_checks = live_checks
         self.live_probe = live_probe or self._probe_live
         self.state_path = os.path.join(data_dir, "notify-state.json")
         self.lock = threading.RLock()
@@ -52,8 +51,8 @@ class NotifierScheduler:
         self.last_result: dict[str, Any] = {"ok": True, "msg": "尚未检查", "ts": 0}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._last_live = 0.0
-        self._last_dyn = 0.0
+        self._live_probed = {}
+        self._dyn_retry = {}
 
     # ---------- 状态文件 ----------
 
@@ -88,20 +87,20 @@ class NotifierScheduler:
 
     # ---------- 配置 ----------
 
-    def _settings(self) -> tuple[str, str, int, int]:
+    def _settings(self) -> tuple[int, int]:
         cfg = self.config.get()
-        return (str(cfg.get("feishu_webhook") or "").strip(),
-                str(cfg.get("feishu_secret") or "").strip(),
-                max(20, as_int(cfg.get("notify_live_seconds"), 60) or 60),
+        return (max(20, as_int(cfg.get("notify_live_seconds"), 60) or 60),
                 max(60, as_int(cfg.get("notify_dyn_seconds"), 300) or 300))
 
     def enabled(self) -> bool:
-        return bool(self._settings()[0])
+        return any(room.get("feishu_webhook_set") for room in self.rooms.list()["items"])
 
     # ---------- 推送 ----------
 
-    def _push(self, payload: dict, what: str) -> bool:
-        webhook, secret, _, _ = self._settings()
+    def _push(self, room_id, payload: dict, what: str) -> bool:
+        webhook, secret = self.rooms.channel(room_id)
+        if not webhook:
+            return False
         try:
             notify.send(webhook, payload, secret, urlopen=self.urlopen)
         except notify.NotifyError as exc:
@@ -133,11 +132,11 @@ class NotifierScheduler:
 
     # ---------- 开播 ----------
 
-    def check_live(self) -> int:
+    def check_live(self, default_interval=None) -> int:
         """返回本次推送的条数。"""
         sent = 0
         for room in (self.rooms.list().get("items") or []):
-            if room.get("notify_live", True) is False:
+            if not room.get("feishu_webhook_set") or room.get("notify_live", True) is False:
                 continue
             # 测试源没有 up 主，去 B 站探开播只会 404，别让它刷日志
             if is_test_room(room):
@@ -145,9 +144,23 @@ class NotifierScheduler:
             rid = as_int(room.get("id"))
             if rid <= 0:
                 continue
+            interval = live_probe_interval(room, default_interval or 60)
+            if interval is None:
+                self._live_probed.pop(rid, None)
+                continue
+            now = time.monotonic()
+            last = self._live_probed.get(rid)
+            if default_interval is not None and last is not None and now - last < interval:
+                continue
             try:
-                brief = self.live_probe(rid)
+                if self.live_checks:
+                    checked, brief = self.live_checks.read(rid, interval, self.live_probe)
+                else:
+                    brief = self.live_probe(rid)
+                    checked = now
+                self._live_probed[rid] = checked
             except Exception as exc:            # 单个房间失败不影响其他
+                self._live_probed[rid] = now
                 self._api = None                # 下次重建，重新播种 cookie
                 self.logs.add("warn", "开播探测失败（%s）：%s" % (rid, exc))
                 continue
@@ -157,6 +170,8 @@ class NotifierScheduler:
             seen = self._seen(key)
             # 状态说在播但开播时间为 0，是 B 站抖动，当没开播
             if status != 1 or live_time <= 0:
+                if status == 0 and "live_time" not in seen:
+                    self._mark(key, live_time=0)
                 continue
             if seen.get("live_time") == live_time:
                 continue                        # 同一场，已经处理过
@@ -166,7 +181,7 @@ class NotifierScheduler:
                 continue                        # 首次只见基线，不推
             uname = str(brief.get("uname") or room.get("uname") or "")
             title = str(brief.get("title") or room.get("title") or "")
-            if self._push(notify.live_card(uname, rid, title),
+            if self._push(room["id"], notify.live_card(uname, rid, title),
                           "%s 开播" % (uname or rid)):
                 sent += 1
         return sent
@@ -176,43 +191,25 @@ class NotifierScheduler:
     def check_dynamics(self) -> int:
         sent = 0
         for room in (self.rooms.list().get("items") or []):
-            if room.get("notify_dynamic", True) is False:
+            if not room.get("feishu_webhook_set") or room.get("notify_dynamic", True) is False:
                 continue
             if room.get("collect_dynamics", True) is False:
                 continue
             mid = as_int(room.get("uid"))
-            if mid <= 0 or self.dynamics is None:
+            if mid <= 0:
                 continue
-            try:
-                fetched, _ = self.dynamics.pull_one(mid, "通知轮询")
-            except Exception as exc:
-                self.logs.add("warn", "拉取动态失败（uid %s）：%s" % (mid, exc))
+            rid = room["id"]
+            epoch = room.get("dyn_notify_epoch", 0)
+            if time.monotonic() < self._dyn_retry.get(rid, 0):
                 continue
-            if not fetched:
-                # B 站常对匿名请求返回 code=0 但 items=[]，看起来像成功其实没拿到
-                self.logs.add("warn", "拉取动态返回 0 条（uid %s）：可能需要登录账号，"
-                                      "或稍后重试" % mid)
-                continue
-            _, items = self.store.list_dynamics(limit=20, mid=mid)
-            if not items:
-                continue
-            newest = max(as_int(item.get("pub_ts")) for item in items)
-            key = "dyn:%d" % mid
-            seen = self._seen(key)
-            base = as_int(seen.get("dyn_pub_ts"))
-            if base <= 0:
-                self._mark(key, dyn_pub_ts=newest)   # 首次只记基线
-                continue
-            fresh = [item for item in items if as_int(item.get("pub_ts")) > base]
-            if not fresh:
-                continue
-            self._mark(key, dyn_pub_ts=newest)
-            uname = str(room.get("uname") or "")
-            for item in sorted(fresh, key=lambda x: as_int(x.get("pub_ts"))):
-                if self._push(notify.dynamic_card(
-                        uname, mid, str(item.get("text") or ""),
-                        str(item.get("jump_url") or "")), "%s 新动态" % (uname or mid)):
-                    sent += 1
+            for item in self.store.pending_dynamic_alerts(rid, epoch):
+                uname = room.get("uname") or str(mid)
+                if not self._push(rid, notify.dynamic_card(uname, mid, item["text"], item["jump_url"]),
+                                  "%s 新动态" % uname):
+                    self._dyn_retry[rid] = time.monotonic() + 60
+                    break
+                self.store.confirm_dynamic_alert(rid, item["dyn_id"])
+                sent += 1
         return sent
 
     # ---------- 线程 ----------
@@ -220,19 +217,15 @@ class NotifierScheduler:
     def tick(self) -> None:
         if not self.enabled():
             return
-        _, _, live_sec, dyn_sec = self._settings()
-        now = time.time()
-        if now - self._last_live >= live_sec:
-            self._last_live = now
-            self.check_live()
-        if now - self._last_dyn >= dyn_sec:
-            self._last_dyn = now
-            self.check_dynamics()
+        live_sec, _ = self._settings()
+        self.check_live(live_sec)
+        self.check_dynamics()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
-        self._last_live = self._last_dyn = 0.0
+        self._live_probed.clear()
+        self._dyn_retry = {}
         self._thread = threading.Thread(target=self._loop, daemon=True,
                                         name="notifier")
         self._thread.start()
@@ -251,8 +244,9 @@ class NotifierScheduler:
     def status(self) -> dict[str, Any]:
         with self.lock:
             out = dict(self.last_result)
-        webhook, _, live_sec, dyn_sec = self._settings()
-        out.update({"enabled": bool(webhook), "webhook_set": bool(webhook),
+        live_sec, dyn_sec = self._settings()
+        enabled = self.enabled()
+        out.update({"enabled": enabled, "webhook_set": enabled,
                     "live_seconds": live_sec, "dyn_seconds": dyn_sec,
                     "rooms": len(self.state.get("rooms") or {})})
         return out

@@ -1,16 +1,14 @@
-"""按 up 主逐个拉取动态的定时器。
-
-定时抓取是**每位 up 主自己的设置**（rooms.json 里的 dyn_auto / dyn_hour /
-dyn_minute，默认关闭）：到点只拉这一位，互不影响。整轮结果写进
-`last_result` 供页面展示。
-"""
+"""按房间检查动态，全天检查与指定时段共用抓取结果。"""
 from __future__ import annotations
 
+from concurrent.futures import Future
+from datetime import datetime, time as clock_time, timedelta
 import threading
 import time
 from typing import Any
 
 from dynamics import DynamicsFetcher
+from rooms import BEIJING
 
 from .settings import as_int
 
@@ -30,6 +28,8 @@ class DynamicScheduler:
         # room_id -> (上次未成功时间, 退避秒数, 连续次数)。空结果和失败都进这里，
         # 关键是都**不写 dyn_last_ts**，当天还有机会补抓。
         self._fail: dict[int, tuple[float, int, int]] = {}
+        self._inflight = {}
+        self.legacy_alert_times = {}
         self._thread: threading.Thread | None = None
 
     # ---------- 目标 ----------
@@ -48,7 +48,8 @@ class DynamicScheduler:
 
     def auto_rooms(self) -> list[dict[str, Any]]:
         """打开了定时抓取的采集器（各自带时:分）。"""
-        return self.rooms.auto_dyn_rooms() if self.rooms is not None else []
+        return [r for r in self.rooms.collect_targets("collect_dynamics")
+                if r.get("dyn_poll") or r.get("dyn_windows")] if self.rooms else []
 
     # ---------- 拉取 ----------
 
@@ -70,11 +71,35 @@ class DynamicScheduler:
                             or "未命名")
 
     def pull_one(self, mid: int, reason: str = "手动", limit: int = 20):
-        cookies = self.active_cookie()
-        fetcher = self.fetcher_cls(cookies=cookies)
-        items, _ = fetcher.fetch(as_int(mid), limit=limit)
-        n = self.store.upsert_dynamics(items)
-        return len(items), n
+        mid = as_int(mid)
+        with self.lock:
+            future = self._inflight.get(mid)
+            owner = future is None
+            if owner:
+                self._inflight[mid] = future = Future()
+        if not owner:
+            return future.result()
+        try:
+            items, _ = self.fetcher_cls(cookies=self.active_cookie()).fetch(mid, limit=limit)
+            rooms = [r for r in self.rooms.collect_targets("collect_dynamics")
+                     if r.get("uid") == mid] if self.rooms else []
+            alerts = [(r["id"], r.get("dyn_notify_epoch", 0), self.legacy_alert_times.get(mid, 0))
+                      for r in rooms if r.get("feishu_webhook_set") and r.get("notify_dynamic")]
+            n = self.store.upsert_dynamics(items, alerts=alerts)
+            if n:
+                ts = int(time.time() * 1000)
+                for room in rooms:
+                    self.rooms.settings(room["id"], {"dyn_last_ts": ts})
+                with self.lock:
+                    self._fail.pop(mid, None)
+            future.set_result((len(items), n))
+            return future.result()
+        except Exception as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self.lock:
+                self._inflight.pop(mid, None)
 
     def pull(self, reason: str = "手动", limit: int = 20, mid: int = 0) -> dict[str, Any]:
         mids = [as_int(mid)] if as_int(mid) > 0 else self.targets()
@@ -89,6 +114,8 @@ class DynamicScheduler:
         for one in mids:
             try:
                 got, _ = self.pull_one(one, reason, limit)
+                if not got:
+                    raise ValueError("接口返回 0 条动态")
                 total += got
                 done += 1
             except Exception as exc:            # 单个 up 失败不影响其他
@@ -126,91 +153,71 @@ class DynamicScheduler:
                                         name="dyn-scheduler")
         self._thread.start()
 
-    def _next_run(self, hour: int = 8, minute: int = 0) -> float:
-        """今天的「时:分」时间戳；已经过了就算明天。
+    def next_check(self, room, now=None):
+        if not room.get("collect_dynamics") or not room.get("uid"):
+            return None
+        now = time.time() if now is None else now
+        today = datetime.fromtimestamp(now, BEIJING).date()
+        last = room.get("dyn_last_ts", 0) / 1000
+        with self.lock:
+            retry = self._fail.get(room["uid"], (0, 0, 0))
+        earliest = max(now, retry[0] + retry[1])
+        candidates = []
+        if room.get("dyn_poll"):
+            interval = room.get("dyn_interval") or self.config.get().get("notify_dyn_seconds", 300)
+            candidates.append(max(earliest, last + interval))
+        for window in room.get("dyn_windows", []):
+            dates = ([datetime.fromisoformat(window["date"]).date()] if window["date"] else
+                     [today + timedelta(days=d) for d in (-1, 0, 1, 2)])
+            for day in dates:
+                start = datetime.combine(day, clock_time.fromisoformat(window["start"]), BEIJING)
+                end = datetime.combine(day, clock_time.fromisoformat(window["end"]), BEIJING)
+                if end <= start:
+                    end += timedelta(days=1)
+                due = max(earliest, start.timestamp(), last + window["seconds"])
+                if due >= end.timestamp():
+                    continue
+                if window.get("stop_after_new") and start.timestamp() <= now < end.timestamp():
+                    midnight = datetime.combine(day, clock_time.min, BEIJING)
+                    if self.store.found_dynamic_in_window(room["uid"], start.timestamp(),
+                                                          end.timestamp(), midnight.timestamp()):
+                        continue
+                candidates.append(due)
+        return min(candidates, default=None)
 
-        `time.mktime` 要 9 元组（末尾 isdst），少一项会抛
-        「illegal time tuple argument」——定时线程会直接死掉。
-        """
-        now = time.localtime()
-        target = time.mktime((now.tm_year, now.tm_mon, now.tm_mday,
-                              hour, minute, 0, 0, 0, -1))
-        if target <= time.time():
-            target += 86400
-        return target
-
-    def _loop(self) -> None:
-        """每 30 秒对一次表：到点且今天这个时间点还没拉过就拉。
-
-        不用「睡到明天同一时刻」的长等待，这样手机休眠错过时间点后醒来能补拉，
-        改过时/分也能马上生效；失败后隔 30 分钟再试，避免反复撞风控。
-        """
-        while not self._stop.is_set():
-            if self._stop.wait(30):
-                break
+    def _loop(self):
+        while not self._stop.wait(5):
             try:
                 self._tick()
-            except Exception as exc:            # 定时线程不能因为一次异常就死
-                self.logs.add("error", "动态定时检查出错：%s" % exc, exc=exc)
-
-    def _tick(self) -> None:
-        now = time.time()
-        lt = time.localtime(now)
-        for room in self.auto_rooms():
-            rid = as_int(room.get("id"))
-            uid = as_int(room.get("uid"))
-            if uid <= 0:
-                continue
-            hour = min(23, max(0, as_int(room.get("dyn_hour"), 8)))
-            minute = min(59, max(0, as_int(room.get("dyn_minute"), 0)))
-            target = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
-                                  hour, minute, 0, 0, 0, -1))
-            if now < target:
-                continue                        # 今天还没到点
-            last = as_int(room.get("dyn_last_ts"))
-            if last and last >= int(target * 1000):
-                continue                        # 今天这个时间点已经拉过
-            fail = self._fail.get(rid)
-            if fail and now - fail[0] < fail[1]:
-                continue                        # 退避期内，等下次对表
-            who = room.get("uname") or ("uid %s" % uid)
-            auth = self.auth_label()
-            try:
-                got, _ = self.pull_one(uid, "定时")
             except Exception as exc:
-                # 网络异常 / code!=0 / WBI key 缺失：不记账，30 分钟后重试
-                streak = (fail[2] + 1) if fail else 1
-                self._fail[rid] = (now, 1800, streak)
-                msg = "定时拉取 %s 的动态失败（%s）：%s（%d 分钟后重试）" % (
-                    who, auth, exc, 30)
-                self.logs.add("error", msg, exc=exc)
-                with self.lock:
-                    self.last_result = {"ok": False, "msg": msg,
-                                        "ts": int(now * 1000), "auth": auth,
-                                        "uid": uid}
+                self.logs.add("error", "动态计划检查出错：%s" % exc, exc=exc)
+
+    def _tick(self):
+        for room in self.rooms.collect_targets("collect_dynamics"):
+            room = self.rooms.get(room["id"])
+            if not room:
                 continue
-            if not got:
-                # 接口返回 0 条 = 不可信（B站偶发 code=0 但 items=[]）。绝不写
-                # dyn_last_ts，否则当天不再重试；退避逐次拉长，避免反复撞接口。
-                streak = (fail[2] + 1) if fail else 1
-                backoff = min(300 * 2 ** (streak - 1), 1800)
-                self._fail[rid] = (now, backoff, streak)
-                msg = "定时拉取 %s 的动态：接口返回 0 条，按失败处理（%s，%d 分钟后重试）" % (
-                    who, auth, backoff // 60)
-                self.logs.add("warn", msg)
-                with self.lock:
-                    self.last_result = {"ok": False, "msg": msg,
-                                        "ts": int(now * 1000), "count": 0,
-                                        "mids": [uid], "auth": auth}
+            now = time.time()
+            due = self.next_check(room, now)
+            if due is None or due > now:
                 continue
-            self._fail.pop(rid, None)
-            ts = int(time.time() * 1000)
-            self.rooms.settings(rid, {"dyn_last_ts": ts})
-            msg = "定时拉取 %s 的动态：%d 条（%s）" % (who, got, auth)
-            self.logs.add("info", msg)
+            uid = room["uid"]
+            try:
+                got, _ = self.pull_one(uid, "计划")
+                if not got:
+                    raise ValueError("接口返回 0 条动态")
+            except Exception as exc:
+                with self.lock:
+                    streak = self._fail.get(uid, (0, 0, 0))[2] + 1
+                    delay = min(60 * 2 ** min(streak - 1, 5), 1800)
+                    self._fail[uid] = (time.time(), delay, streak)
+                    self.last_result = {"ok": False, "msg": str(exc),
+                                        "ts": int(time.time() * 1000), "mids": [uid]}
+                self.logs.add("warn", "动态检查失败（%s），%d 秒后可重试：%s" % (uid, delay, exc))
+                continue
             with self.lock:
-                self.last_result = {"ok": True, "msg": msg, "ts": ts,
-                                    "count": got, "mids": [uid], "auth": auth}
+                self.last_result = {"ok": True, "msg": "计划检查 %d 条动态" % got,
+                                    "ts": int(time.time() * 1000), "count": got, "mids": [uid]}
 
     def stop(self) -> None:
         self._stop.set()

@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
+from datetime import date, datetime, timedelta, timezone
 
 # 每间直播间可覆盖的采集参数（服务级配置 host/port/token 等不在此列）
 PARAM_KEYS = ("protover", "heartbeat_seconds", "stale_seconds",
@@ -23,10 +25,61 @@ PARAM_KEYS = ("protover", "heartbeat_seconds", "stale_seconds",
               "record_interact", "auto_record", "record_qn")
 # 采集器可以选择采哪些数据
 COLLECT_KEYS = ("collect_live", "collect_dynamics", "live_only")
-# 动态定时抓取：按 up 主各存一份（默认关闭），dyn_last_ts 是内部记录的上次成功时间
-SCHED_KEYS = ("dyn_auto", "dyn_hour", "dyn_minute", "dyn_last_ts")
-# 推送开关：按 up 主各存一份，默认开（全局 webhook 为空时一律不推）
+# 推送开关：按 up 主各存一份，默认开（房间 webhook 为空时一律不推）
 NOTIFY_KEYS = ("notify_live", "notify_dynamic")
+
+BEIJING = timezone(timedelta(hours=8))
+
+
+def validate_live_windows(rows, minimum=20):
+    if not isinstance(rows, list):
+        raise ValueError("检测时段必须是列表")
+    clean = []
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise ValueError("第 %d 个检测时段格式错误" % i)
+        start, end = row.get("start"), row.get("end")
+        if not all(isinstance(v, str) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", v)
+                   for v in (start, end)) or start == end:
+            raise ValueError("第 %d 个时段需要不同的开始和结束时间（HH:MM）" % i)
+        day = row.get("date", "")
+        if day != "":
+            try:
+                if date.fromisoformat(day).isoformat() != day:
+                    raise ValueError
+            except (ValueError, TypeError):
+                raise ValueError("第 %d 个一次性时段需要开始日期（YYYY-MM-DD）" % i)
+        interval = row.get("seconds")
+        if type(interval) is not int or not minimum <= interval <= 3600:
+            raise ValueError("第 %d 个时段的检测间隔须为 %d–3600 秒的整数" % (i, minimum))
+        clean.append(dict(start=start, end=end, date=day, seconds=interval))
+    return clean
+
+
+def live_all_day(room):
+    # Older rooms stored the all-day flag only as a fallback for enabled windows.
+    return room.get("live_poll", not room.get("live_windows_enabled") or
+                    bool(room.get("live_outside_windows")))
+
+
+def live_probe_interval(room, default, now=None):
+    """北京时间，左闭右开；跨零点的一次性窗口归属开始日。"""
+    baseline = (room.get("live_interval") or default) if live_all_day(room) else None
+    if not room.get("live_windows_enabled"):
+        return baseline
+    local = datetime.fromtimestamp(time.time() if now is None else now, BEIJING)
+    clock = local.strftime("%H:%M")
+    active = [baseline] if baseline is not None else []
+    for window in room.get("live_windows", []):
+        start, end = window["start"], window["end"]
+        day = local.date()
+        if start > end and clock < end:
+            day -= timedelta(days=1)
+        elif not (start <= clock and (start > end or clock < end)):
+            continue
+        if not window["date"] or window["date"] == day.isoformat():
+            active.append(window["seconds"])
+    return min(active, default=None)
 
 
 def _as_int(value, default=0):
@@ -41,6 +94,24 @@ def _as_int(value, default=0):
 # is_test_room()，免得拿假房间去调接口刷日志。
 def is_test_room(room):
     return _as_int((room or {}).get("uid")) <= 0
+
+
+def migrate_daily_check(item, poll):
+    windows = list(item.get("dyn_windows") or [])
+    if not item.get("dyn_auto") or poll:
+        return windows
+    hour = min(23, max(0, _as_int(item.get("dyn_hour"), 8)))
+    minute = min(59, max(0, _as_int(item.get("dyn_minute"))))
+    start = "%02d:%02d" % (hour, minute)
+    for window in windows:
+        if window.get("date"):
+            continue
+        a, b = window["start"], window["end"]
+        if (a <= start < b) or (a > b and (start >= a or start < b)):
+            return windows
+    end = (hour * 60 + minute + 1) % 1440
+    windows.append(dict(start=start, end="%02d:%02d" % divmod(end, 60), date="", seconds=60))
+    return windows
 
 
 class RoomStore:
@@ -67,12 +138,18 @@ class RoomStore:
                 with self.lock:
                     self.items = clean
         except (OSError, ValueError):
-            pass
+            return
+        if isinstance(items, list) and any(isinstance(x, dict) and
+                any(k in x for k in ("dyn_auto", "dyn_hour", "dyn_minute")) for x in items):
+            with self.lock:
+                self._save()
 
     @staticmethod
     def _normalize(item):
         rid = _as_int(item.get("id"))
         params = item.get("params") if isinstance(item.get("params"), dict) else {}
+        poll = bool(item.get("dyn_poll", bool(item.get("feishu_webhook")) and
+                             item.get("notify_dynamic", True)))
         return {"id": rid,
                 "label": str(item.get("label") or ("房间 %s" % rid))[:80],
                 "title": str(item.get("title") or "")[:200],
@@ -87,11 +164,18 @@ class RoomStore:
                 "collect_dynamics": item.get("collect_dynamics", True) is not False,
                 # 只在开播期间连弹幕服务器；没开播就只定时探状态
                 "live_only": item.get("live_only", False) is True,
-                # 定时抓取动态：每位 up 主单独设置，默认关闭
-                "dyn_auto": item.get("dyn_auto", False) is True,
-                "dyn_hour": min(23, max(0, _as_int(item.get("dyn_hour"), 8))),
-                "dyn_minute": min(59, max(0, _as_int(item.get("dyn_minute"), 0))),
+                "live_poll": live_all_day(item),
+                "live_interval": _as_int(item.get("live_interval")),
+                "live_outside_windows": item.get("live_outside_windows") is True,
+                "live_windows_enabled": item.get("live_windows_enabled") is True,
+                "live_windows": item.get("live_windows", []),
+                "dyn_poll": poll,
+                "dyn_interval": _as_int(item.get("dyn_interval")),
+                "dyn_windows": migrate_daily_check(item, poll),
+                "dyn_notify_epoch": _as_int(item.get("dyn_notify_epoch")),
                 "dyn_last_ts": _as_int(item.get("dyn_last_ts")),
+                "feishu_webhook": str(item.get("feishu_webhook") or ""),
+                "feishu_secret": str(item.get("feishu_secret") or ""),
                 "notify_live": item.get("notify_live", True) is not False,
                 "notify_dynamic": item.get("notify_dynamic", True) is not False,
                 "params": {k: params[k] for k in PARAM_KEYS if k in params},
@@ -105,14 +189,26 @@ class RoomStore:
             json.dump({"items": self.items}, handle, ensure_ascii=False, indent=2)
         os.replace(tmp, self.path)
 
+    @staticmethod
+    def _public(item):
+        room = dict(item)
+        for key in ("feishu_webhook", "feishu_secret"):
+            room[key + "_set"] = bool(room.pop(key, ""))
+        return room
+
+    def channel(self, room_id):
+        with self.lock:
+            item = next((x for x in self.items if x["id"] == _as_int(room_id)), {})
+            return item.get("feishu_webhook", ""), item.get("feishu_secret", "")
+
     def list(self):
         with self.lock:
-            return {"ok": True, "items": [dict(x) for x in self.items]}
+            return {"ok": True, "items": [self._public(x) for x in self.items]}
 
     def get(self, room_id):
         rid = _as_int(room_id)
         with self.lock:
-            return next((dict(x) for x in self.items if x["id"] == rid), None)
+            return next((self._public(x) for x in self.items if x["id"] == rid), None)
 
     def add(self, room_id, label="", brief=None):
         rid = _as_int(room_id)
@@ -133,7 +229,7 @@ class RoomStore:
                     if brief:
                         self._apply_brief(item, brief)
                     self._save()
-                    return dict(item), False
+                    return self._public(item), False
             item = self._normalize({
                 "id": rid, "label": display, "title": title,
                 "uid": brief.get("uid"), "short_id": brief.get("short_id"),
@@ -144,24 +240,18 @@ class RoomStore:
                 "created_at": int(time.time() * 1000)})
             self.items.append(item)
             self._save()
-            return dict(item), True
+            return self._public(item), True
 
     def find_by_uid(self, uid):
         uid = _as_int(uid)
         with self.lock:
-            return next((dict(x) for x in self.items if uid and x["uid"] == uid),
+            return next((self._public(x) for x in self.items if uid and x["uid"] == uid),
                         None)
 
     def collect_targets(self, key="collect_dynamics"):
         """返回打开了某个采集开关的采集器（用于按 up 主拉动态）。"""
         with self.lock:
-            return [dict(x) for x in self.items if x.get(key, True)]
-
-    def auto_dyn_rooms(self):
-        """打开了「采集动态 + 每天定时拉取」的采集器，各带自己的时/分。"""
-        with self.lock:
-            return [dict(x) for x in self.items
-                    if x.get("collect_dynamics", True) and x.get("dyn_auto")]
+            return [self._public(x) for x in self.items if x.get(key, True)]
 
     @staticmethod
     def _apply_brief(item, brief):
@@ -174,6 +264,11 @@ class RoomStore:
         if brief.get("face"):
             item["face"] = str(brief["face"])[:300]
 
+    @staticmethod
+    def _dynamic_alerts(item):
+        return bool(item.get("feishu_webhook") and item.get("notify_dynamic") and
+                    item.get("collect_dynamics"))
+
     def settings(self, room_id, patch):
         """合并保存某个采集器的开关与采集参数；不存在返回 None。"""
         rid = _as_int(room_id)
@@ -181,24 +276,32 @@ class RoomStore:
             for item in self.items:
                 if item["id"] == rid:
                     params = item.setdefault("params", {})
+                    was_enabled = self._dynamic_alerts(item)
                     for key, value in (patch or {}).items():
                         if key in PARAM_KEYS:
                             params[key] = value
                         elif key in COLLECT_KEYS:
                             item[key] = bool(value)
+                        elif key in ("feishu_webhook", "feishu_secret"):
+                            item[key] = value
                         elif key in NOTIFY_KEYS:
                             item[key] = bool(value)
-                        elif key == "dyn_auto":
-                            item["dyn_auto"] = bool(value)
-                        elif key == "dyn_hour":
-                            item["dyn_hour"] = min(23, max(0, _as_int(value, 8)))
-                        elif key == "dyn_minute":
-                            item["dyn_minute"] = min(59,
-                                                     max(0, _as_int(value, 0)))
+                        elif key in ("live_windows", "live_windows_enabled", "live_outside_windows",
+                                     "live_poll", "live_interval"):
+                            item[key] = value
+                        elif key in ("dyn_poll", "dyn_interval", "dyn_windows"):
+                            item[key] = value
                         elif key == "dyn_last_ts":
                             item["dyn_last_ts"] = _as_int(value)
+                    if "live_poll" in patch:
+                        item["live_outside_windows"] = item["live_poll"]
+                    elif "live_windows_enabled" in patch or "live_outside_windows" in patch:
+                        item["live_poll"] = (not item["live_windows_enabled"] or
+                                             item["live_outside_windows"])
+                    if was_enabled != self._dynamic_alerts(item):
+                        item["dyn_notify_epoch"] = time.time_ns() // 1000000
                     self._save()
-                    return dict(item)
+                    return self._public(item)
         return None
 
     def refresh(self, room_id, brief):
@@ -208,7 +311,7 @@ class RoomStore:
                 if item["id"] == rid:
                     self._apply_brief(item, brief or {})
                     self._save()
-                    return dict(item)
+                    return self._public(item)
         return None
 
     def remove(self, room_id):

@@ -134,6 +134,14 @@ CREATE TABLE IF NOT EXISTS runs (
   config_json TEXT
 );
 
+CREATE TABLE IF NOT EXISTS dynamic_alert_baseline (
+    room_id INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, floor_ts INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dynamic_alerts (
+    room_id INTEGER NOT NULL, dyn_id TEXT NOT NULL, sent INTEGER NOT NULL,
+    PRIMARY KEY(room_id, dyn_id)
+);
+CREATE INDEX IF NOT EXISTS idx_dyn_pending ON dynamic_alerts(room_id, sent);
 CREATE TABLE IF NOT EXISTS dynamics (
   dyn_id      TEXT PRIMARY KEY,
   mid         INTEGER NOT NULL DEFAULT 0,
@@ -233,7 +241,8 @@ MIGRATIONS = {
                    "tid": "TEXT NOT NULL DEFAULT ''",
                    "medal_name": "TEXT NOT NULL DEFAULT ''",
                    "medal_level": "INTEGER NOT NULL DEFAULT 0"},
-    "dynamics": {"comment_id": "TEXT NOT NULL DEFAULT ''",
+    "dynamics": {"first_seen_at": "INTEGER NOT NULL DEFAULT 0",
+                 "comment_id": "TEXT NOT NULL DEFAULT ''",
                  "comment_type": "INTEGER NOT NULL DEFAULT 0",
                  "rid": "TEXT NOT NULL DEFAULT ''",
                  "author_name": "TEXT NOT NULL DEFAULT ''",
@@ -254,6 +263,7 @@ MIGRATIONS = {
 
 # 历史导入去重：同一份历史库反复导入不会重复写（NULL 不参与唯一约束）
 POST_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_dyn_first_seen ON dynamics(mid, first_seen_at);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_dm_import
   ON danmaku(import_key) WHERE import_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_ev_import
@@ -334,7 +344,9 @@ class Store:
         self.db.commit()
         # 查询走另一条只读连接：WAL 下读不阻塞写，也不被写锁挡住。首页聚合
         # 这类要扫好几秒的查询就不会把采集入库和别的接口一起堵住。
-        self.ro = self._open_reader(path)
+        # HTTP 工作线程和后台刷新线程各自持有读连接。
+        self._readers = threading.local()
+        self._seg_load_locks = {}
         self._seg_cache = {}        # room_id -> (ts, segments)
         self._storage_cache = None  # (ts, payload)
         self._viewer_cache = None   # (ts, {room_id: 去重观众数})
@@ -351,7 +363,7 @@ class Store:
         if path == ":memory:" or path.startswith("file::memory:"):
             return None
         try:
-            conn = sqlite3.connect(path, check_same_thread=False)
+            conn = sqlite3.connect(path)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=1")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -359,12 +371,17 @@ class Store:
         except sqlite3.Error:
             return None
 
-    def _q(self, sql, args=()):
-        """只读查询入口：有只读连接就用它（不占写锁），否则退回主连接加锁。"""
-        if self.ro is not None:
-            return self.ro.execute(sql, args)
+    def _q(self, sql, args=(), *, one=False):
+        if not hasattr(self._readers, "conn"):
+            self._readers.conn = self._open_reader(self.path)
+        conn = self._readers.conn
+        if conn is not None:
+            cursor = conn.execute(sql, args)
+            return cursor.fetchone() if one else cursor.fetchall()
+        # 内存库等只能使用主连接，执行和取结果必须在同一把锁内。
         with self.lock:
-            return self.db.execute(sql, args)
+            cursor = self.db.execute(sql, args)
+            return cursor.fetchone() if one else cursor.fetchall()
 
     def _write(self, sql, args=()):
         with self.lock:
@@ -529,7 +546,7 @@ class Store:
         rid = _as_int(room_id)
         mid = _as_int(mid)
         with self.lock:
-            for table in ("danmaku", "sc_message", "room_event"):
+            for table in ("danmaku", "sc_message", "room_event", "dynamic_alerts", "dynamic_alert_baseline"):
                 if rid:
                     self.db.execute("DELETE FROM %s WHERE room_id=?" % table,
                                     (rid,))
@@ -785,17 +802,17 @@ class Store:
             "SELECT COUNT(*), COUNT(DISTINCT uid) FROM danmaku "
             "WHERE room_id=? AND received_at>=?" +
             (" AND received_at<?" if until else ""),
-            ((rid, since, until) if until else (rid, since))).fetchone()
+            ((rid, since, until) if until else (rid, since)), one=True)
         sc = self._q(
             "SELECT COUNT(*), COALESCE(SUM(price),0), COUNT(DISTINCT uid) "
             "FROM sc_message WHERE room_id=? AND received_at>=? AND deleted=0" +
             (" AND received_at<?" if until else ""),
-            ((rid, since, until) if until else (rid, since))).fetchone()
+            ((rid, since, until) if until else (rid, since)), one=True)
         ev = self._q(
             "SELECT COUNT(*) FROM room_event "
             "WHERE room_id=? AND received_at>=? AND kind<>'live'" +
             (" AND received_at<?" if until else ""),
-            ((rid, since, until) if until else (rid, since))).fetchone()[0]
+            ((rid, since, until) if until else (rid, since)), one=True)[0]
         # 观众数：弹幕与 SC 发送者 uid 的并集（SQL 去重）
         extra = " AND received_at<?" if until else ""
         vargs = (rid, since, until) if until else (rid, since)
@@ -805,7 +822,7 @@ class Store:
             "AND received_at>=?" + extra + " UNION "
             "SELECT uid FROM sc_message WHERE uid>0 AND room_id=? "
             "AND received_at>=?" + extra + ")",
-            vargs + vargs).fetchone()[0]
+            vargs + vargs, one=True)[0]
         return {"danmaku": dm[0], "sc": sc[0], "events": ev,
                 "sc_amount": sc[1], "viewers": viewers,
                 "interactions": dm[0] + sc[0] + ev,
@@ -836,9 +853,15 @@ class Store:
             if now - hit[0] >= self.SEG_TTL:
                 self._refresh_segments_async(rid)
             return hit[1]
-        segs = self._live_segments(rid)
-        self._seg_cache[rid] = (now, segs)
-        return segs
+        with self._bg_lock:
+            cold_lock = self._seg_load_locks.setdefault(rid, threading.Lock())
+        with cold_lock:
+            hit = self._seg_cache.get(rid)
+            if hit is None:
+                segs = self._live_segments(rid)
+                hit = (time.time(), segs)
+                self._seg_cache[rid] = hit
+            return hit[1]
 
     def _refresh_segments_async(self, rid):
         """后台重算某个房间的场次统计；同房间已有任务在跑就不重复起线程。"""
@@ -972,14 +995,14 @@ class Store:
             "SELECT MIN(t) FROM (SELECT MIN(received_at) AS t FROM danmaku "
             "WHERE room_id=? UNION ALL SELECT MIN(received_at) FROM sc_message "
             "WHERE room_id=? UNION ALL SELECT MIN(received_at) FROM room_event "
-            "WHERE room_id=? AND kind<>'live')", (rid, rid, rid)).fetchone()[0]
+            "WHERE room_id=? AND kind<>'live')", (rid, rid, rid), one=True)[0]
 
     def last_live_mark(self, rid):
         """最近一条开播 / 下播记录：(received_at, detail)，没有则 None。"""
         row = self._q(
             "SELECT received_at, detail FROM room_event "
             "WHERE room_id=? AND kind='live' "
-            "ORDER BY received_at DESC, seq DESC LIMIT 1", (rid,)).fetchone()
+            "ORDER BY received_at DESC, seq DESC LIMIT 1", (rid,), one=True)
         return (row[0], row[1]) if row else None
 
     def delete_recording(self, rec_id):
@@ -1047,15 +1070,15 @@ class Store:
 
     # ---------------- dynamics ----------------
 
-    def upsert_dynamics(self, rows):
+    def upsert_dynamics(self, rows, alerts=()):
         """Insert or refresh dynamics; translation is never overwritten."""
         if not rows:
             return 0
         sql = """INSERT INTO dynamics
             (dyn_id, mid, pub_ts, dyn_type, text, pics, jump_url, fetched_at,
              comment_id, comment_type, rid, author_name, author_face,
-             pub_action, pub_location, official_desc, views_text, orig)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             pub_action, pub_location, official_desc, views_text, orig, first_seen_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(dyn_id) DO UPDATE SET
               mid=excluded.mid, pub_ts=excluded.pub_ts, dyn_type=excluded.dyn_type,
               text=excluded.text, pics=excluded.pics, jump_url=excluded.jump_url,
@@ -1067,6 +1090,7 @@ class Store:
               official_desc=excluded.official_desc, views_text=excluded.views_text,
               orig=excluded.orig"""
         data = []
+        fetched_at = int(time.time() * 1000)
         for r in rows:
             if not (r.get("id") or r.get("dyn_id")):
                 continue
@@ -1077,13 +1101,50 @@ class Store:
                          _as_int(r.get("mid")), _as_int(r.get("pub_ts")),
                          str(r.get("type") or ""), str(r.get("text") or ""),
                          json.dumps(r.get("pics") or [], ensure_ascii=False),
-                         str(r.get("jump_url") or ""), int(time.time() * 1000),
+                         str(r.get("jump_url") or ""), fetched_at,
                          *[extra.get(k, 0 if raw_fields.DYN_FIELDS[k][1] == "int" else "")
-                           for k in raw_fields.DYN_FIELDS]))
-        with self.lock:
+                           for k in raw_fields.DYN_FIELDS], fetched_at))
+        with self.lock, self.db:
             self.db.executemany(sql, data)
-            self.db.commit()
+            for rid, epoch, legacy_ts in alerts:
+                if not data:
+                    continue
+                base = self.db.execute(
+                    "SELECT epoch, floor_ts FROM dynamic_alert_baseline WHERE room_id=?", (rid,)
+                ).fetchone()
+                initial = not base or base["epoch"] != epoch
+                if initial:
+                    self.db.execute("DELETE FROM dynamic_alerts WHERE room_id=?", (rid,))
+                    floor = legacy_ts if legacy_ts and not epoch else max(row[2] for row in data)
+                    self.db.execute("INSERT OR REPLACE INTO dynamic_alert_baseline VALUES (?,?,?)",
+                                    (rid, epoch, floor))
+                else:
+                    floor = base["floor_ts"]
+                baseline_only = initial and (bool(epoch) or not legacy_ts)
+                candidates = [(rid, row[0], int(baseline_only))
+                              for row in data if row[2] >= floor and
+                              not (legacy_ts and not epoch and row[2] == legacy_ts)]
+                self.db.executemany("INSERT OR IGNORE INTO dynamic_alerts VALUES (?,?,?)", candidates)
         return len(data)
+
+    def found_dynamic_in_window(self, mid, start, end, published_since):
+        with self.lock:
+            return self.db.execute(
+                "SELECT 1 FROM dynamics WHERE mid=? AND first_seen_at>=? AND first_seen_at<? "
+                "AND pub_ts>=? LIMIT 1",
+                (mid, int(start * 1000), int(end * 1000), int(published_since))
+            ).fetchone() is not None
+
+    def pending_dynamic_alerts(self, rid, epoch):
+        with self.lock:
+            return [dict(row) for row in self.db.execute(
+                "SELECT d.dyn_id,d.text,d.jump_url FROM dynamic_alerts a "
+                "JOIN dynamics d USING(dyn_id) JOIN dynamic_alert_baseline b USING(room_id) "
+                "WHERE a.room_id=? AND b.epoch=? AND a.sent=0 ORDER BY d.pub_ts,d.dyn_id LIMIT 20",
+                (rid, epoch))]
+
+    def confirm_dynamic_alert(self, rid, dyn_id):
+        self._write("UPDATE dynamic_alerts SET sent=1 WHERE room_id=? AND dyn_id=?", (rid, dyn_id))
 
     def last_dyn_fetch(self, mid=0):
         """某位 up 主最近一次拉到动态的时间（老数据没有 dyn_last_ts 时兜底）。"""
@@ -1186,7 +1247,7 @@ class Store:
             return self._q(sql, args)
         except sqlite3.Error:
             with self.lock:
-                return self.db.execute(sql, args)
+                return self.db.execute(sql, args).fetchall()
 
     def invalidate_storage(self):
         """删过视频文件后让存储明细重新扫一遍。"""
@@ -1353,12 +1414,12 @@ class Store:
 
         sc = self._q(
             "SELECT COALESCE(SUM(price),0), COALESCE(MAX(price),0) "
-            "FROM sc_message WHERE deleted=0").fetchone()
+            "FROM sc_message WHERE deleted=0", one=True)
         totals["sc_amount"] = sc[0]
         totals["sc_max"] = sc[1]
         totals["rooms"] = len(by_room)
         totals["dynamics"] = self._q(
-            "SELECT COUNT(*) FROM dynamics").fetchone()[0]
+            "SELECT COUNT(*) FROM dynamics", one=True)[0]
 
         for row in self._q(
                 "SELECT room_id, COALESCE(SUM(price),0) AS s FROM sc_message "

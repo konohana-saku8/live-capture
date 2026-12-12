@@ -35,7 +35,7 @@ adb shell run-as com.termux …
 
 ## 准备
 
-**1. Python 环境**（单独一个，不碰项目里的 `.venv-host`）
+**1. Python 3.11 或以上环境**
 
 ```bash
 python -m venv .venv-pc
@@ -87,10 +87,10 @@ python -m venv .venv-pc
 命令行（没装 PySide6 或想挂计划任务时）：
 
 ```bash
-.venv-host/Scripts/python -m pctools.cli --scan          # 只看清单
-.venv-host/Scripts/python -m pctools.cli --discover --scan  # 先探测地址再扫描
-.venv-host/Scripts/python -m pctools.cli --dry --limit 1 # 试算一片
-.venv-host/Scripts/python -m pctools.cli --run           # 全量处理
+.venv-pc/Scripts/python -m pctools.cli --scan          # 只看清单
+.venv-pc/Scripts/python -m pctools.cli --discover --scan  # 先探测地址再扫描
+.venv-pc/Scripts/python -m pctools.cli --dry --limit 1 # 试算一片
+.venv-pc/Scripts/python -m pctools.cli --run           # 全量处理
 ```
 
 单独探测（不压缩，只报地址）：
@@ -109,12 +109,12 @@ python -m pctools.core.discover --no-cache # 忽略缓存，强制重扫
 **校验三关**，任一不过就中止，手机上的原文件一个字节都不动：
 
 - 视频帧数与源一致（`-fps_mode passthrough`，不插帧不丢帧）
-- `duration` 与 `mp4_parts[idx].duration_ms` 差 ≤ 100 ms —— 弹幕轴按毫秒对齐，
+- `duration` 与 `mp4_parts[idx].duration_ms` 差 ≤ 150 ms —— 弹幕轴按毫秒对齐，
   这条最关键
-- 抽样 SSIM ≥ 0.97（可在界面关掉，快一点）
+- 默认整片 SSIM ≥ 0.96，可在界面关闭画质比对。实际节省至少 15% 才回传。
 
 **回传是原子的**：先写到目标同目录的 `.incoming`，校验通过才 `os.replace`，
-然后重算 `bytes`/`duration_ms` 并让前端缓存失效。
+回传时核对 SHA-256，再更新 `bytes`、`duration_ms` 和压缩标记。下次扫描会跳过已压缩的分片。
 
 **原件留 7 天**：压好的原始下载文件放在 `~/.live-capture-pc/work/archive/<日期>/`，
 误判了可以反向上传回去。改 `keep_days` 可调，0 表示不留。

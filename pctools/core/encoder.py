@@ -44,7 +44,15 @@ def detect(ffmpeg: str) -> list[str]:
         return []
     text = (out.stdout or "") + (out.stderr or "")
     found = [k for k in ORDER if CODECS[k] in text]
-    return found
+    available = []
+    for kind in found:
+        trial = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+             "color=size=320x240", "-frames:v", "1", "-c:v", CODECS[kind],
+             "-f", "null", "-"], capture_output=True, creationflags=CREATE_NO_WINDOW)
+        if trial.returncode == 0:
+            available.append(kind)
+    return available
 
 
 def pick(available: list[str], prefer: str = "auto") -> str:
@@ -88,13 +96,13 @@ def build(ffmpeg: str, src: str, dst: str, *, encoder: str, crf: int = 23,
     return ([ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
              "-progress", "pipe:1", "-nostats",
              "-i", src, "-map", "0:v:0", "-map", "0:a:0?", "-fps_mode",
-             "passthrough"] + venc +
-            ["-c:a", "aac", "-b:a", "%dk" % audio_bitrate, "-ac", "2",
+             "passthrough", "-enc_time_base:v", "-1"] + venc +
+            ["-c:a", "aac", "-b:a", "%dk" % audio_bitrate,
              "-pix_fmt", "yuv420p", "-movflags", "+faststart", dst])
 
 
 def run(cmd: list[str], duration_ms: int, on_progress=None,
-        holder: dict | None = None) -> tuple[int, str]:
+        holder: dict | None = None, on_frame=None) -> tuple[int, str]:
     """跑命令，返回 ``(returncode, stderr 尾部)``。
 
     ``on_progress(percent)`` 会被高频调用（每 ~0.5 秒一次）。
@@ -110,14 +118,14 @@ def run(cmd: list[str], duration_ms: int, on_progress=None,
         total = max(1, int(duration_ms))
         for line in proc.stdout or []:
             line = line.strip()
+            if line.startswith("frame=") and on_frame:
+                on_frame(int(line.split("=", 1)[1]))
             if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
                 raw = line.split("=", 1)[1]
                 try:
                     us = int(raw)
                 except ValueError:
                     continue
-                if line.startswith("out_time_ms="):
-                    us *= 1000        # 旧版 ffmpeg 这个字段名写的其实是微秒
                 if on_progress:
                     on_progress(min(0.999, us / 1000.0 / total))
             elif line == "progress=end" and on_progress:
@@ -149,10 +157,9 @@ def sample_cmd(ffmpeg: str, src: str, dst: str, *, start: int, seconds: int,
                audio_bitrate: int) -> list[str]:
     """试算命令：只压中间一段，用来外推全片体积。
 
-    ``-ss`` 放在 ``-i`` 之后（解码后切）保证切点落在帧边界；源是 MP4 时
-    精确到帧，这也是全程用 MP4 而不是 FLV 的原因之一。
+    输入端定位到对应关键帧，再由转码器精确裁切。
     """
     base = build(ffmpeg, src, dst, encoder=encoder, crf=crf,
                  max_bitrate=max_bitrate, audio_bitrate=audio_bitrate)
-    j = base.index("-map")
-    return base[:j] + ["-ss", str(start), "-t", str(seconds)] + base[j:]
+    j = base.index("-i")
+    return base[:j] + ["-ss", str(start)] + base[j:j+2] + ["-t", str(seconds)] + base[j+2:]

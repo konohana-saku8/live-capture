@@ -328,6 +328,7 @@ class RecordingService:
                                       .lower().endswith(".flv") else "mp4")}),
             "mp4_parts": [
                 {"index": i, "name": os.path.basename(p.get("path") or ""),
+                 "recompressed_at": p.get("recompressed_at") or 0,
                  "started_at": p.get("started_at") or 0,
                  "bytes": p.get("bytes") or 0,
                  "duration_ms": p.get("duration_ms") or 0}

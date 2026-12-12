@@ -25,8 +25,6 @@ const pushForm = reactive({
 let snapshot = ''
 let pushSnapshot = ''
 const tokenField = ref('')
-const webhookField = ref('')
-const secretField = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
 const acctName = ref('')
 const uploading = ref(false)
@@ -54,8 +52,7 @@ onBeforeUnmount(() => {
 
 const dirty = computed(() =>
   (snapshot !== '' && JSON.stringify(form) !== snapshot) ||
-  (pushSnapshot !== '' && JSON.stringify(pushForm) !== pushSnapshot) ||
-  !!webhookField.value || !!secretField.value)
+  (pushSnapshot !== '' && JSON.stringify(pushForm) !== pushSnapshot))
 
 watchEffect(() => {
   state.dirty.cfg = dirty.value
@@ -113,16 +110,10 @@ async function savePush() {
     notify_live_seconds: Number(pushForm.notify_live_seconds),
     notify_dyn_seconds: Number(pushForm.notify_dyn_seconds),
   }
-  const hook = webhookField.value.trim()
-  if (hook) payload.feishu_webhook = hook
-  const sec = secretField.value.trim()
-  if (sec) payload.feishu_secret = sec
   try {
     const j = await postJson('/api/config', payload)
-    hint('push', '推送配置已保存' +
+    hint('push', '检测间隔已保存' +
       (j.restart_required ? '；采集运行中，需停止后重新启动才生效' : ''), 'ok')
-    webhookField.value = ''
-    secretField.value = ''
     pushSnapshot = JSON.stringify(pushForm)
     flashSaved('push', 'ok')
     await loadStatus()
@@ -144,16 +135,6 @@ async function clearToken() {
   }
 }
 
-async function testPush() {
-  const hook = webhookField.value.trim() || undefined
-  const secret = secretField.value.trim() || undefined
-  try {
-    await postJson('/api/notify/test', { webhook: hook, secret })
-    hint('push', '测试消息已发出，去飞书看看', 'ok')
-  } catch (e: any) {
-    hint('push', '推送测试失败：' + e.message, 'err')
-  }
-}
 
 async function clearData() {
   if (!confirm('确定清空全部弹幕 / SC / 事件记录？此操作不可撤销。')) return
@@ -312,23 +293,11 @@ function refreshAccounts() {
 
     <section class="card">
       <div class="sec-head">
-        <h2><i>◆</i>开播 / 动态推送</h2>
-        <span class="more">飞书自定义机器人；每位 up 主的开关在采集器页</span>
+        <h2><i>◆</i>检测默认间隔</h2>
+        <span class="more">飞书通知渠道在各直播间单独配置</span>
       </div>
       <form @submit.prevent="savePush">
         <div class="fields">
-          <div>
-            <label>飞书 webhook</label>
-            <input v-model="webhookField" type="password" autocomplete="off"
-                   :placeholder="state.cfg?.feishu_webhook_set ? '已设置 · 留空不修改' : 'https://open.feishu.cn/open-apis/bot/v2/hook/…'">
-          </div>
-          <div>
-            <label>签名校验 secret</label>
-            <input v-model="secretField" type="password" autocomplete="off"
-                   :placeholder="state.cfg?.feishu_secret_set ? '已设置 · 留空不修改' : '机器人没开签名校验就留空'">
-          </div>
-        </div>
-        <div class="fields" style="margin-top:16px">
           <div>
             <label>开播探测间隔（秒）</label>
             <input v-model.number="pushForm.notify_live_seconds" type="number" min="20" max="3600">
@@ -340,10 +309,8 @@ function refreshAccounts() {
         </div>
         <div class="row" style="margin-top:14px">
           <button class="btn primary" :class="pushFlash" type="submit">
-            {{ pushFlash === 'ok' ? '✓ 已保存' : pushFlash === 'err' ? '保存失败' : '保存推送配置' }}
+            {{ pushFlash === 'ok' ? '✓ 已保存' : pushFlash === 'err' ? '保存失败' : '保存检测间隔' }}
           </button>
-          <button class="btn" type="button" @click="testPush">发一条测试消息</button>
-          <span class="muted">webhook 留空表示不修改或不推送；改完点本栏的「保存推送配置」才生效</span>
         </div>
       </form>
       <div class="hint" :class="state.hints.push.kind">{{ state.hints.push.msg }}</div>

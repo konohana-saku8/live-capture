@@ -103,10 +103,10 @@ class PartsModel(QAbstractTableModel):
         if col == 4:
             return human_size(part.bytes)
         if col == 5:
-            if part.est_bytes:
-                return human_size(part.est_bytes)
             if part.status == "done":
                 return human_size(part.bytes - part.saved)
+            if part.est_bytes:
+                return human_size(part.est_bytes)
             return "—"
         if col == 6:
             if part.status == "done" and part.saved:

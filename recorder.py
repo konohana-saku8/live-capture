@@ -149,7 +149,7 @@ class LiveRecorder:
                     raise RuntimeError("磁盘剩余空间不足 %d MB" %
                                        (MIN_FREE_BYTES // 1024 // 1024))
                 urls, real_qn = api.get_play_urls(self.room_id, qn=self._qn)
-                if real_qn and real_qn != self._actual_qn:
+                if real_qn != self._actual_qn:
                     with self.lock:
                         prev_qn = self._actual_qn
                         self._actual_qn = int(real_qn)
@@ -157,7 +157,7 @@ class LiveRecorder:
                     # 转码线路/节点,后续分片参数可能不同。
                     self.log("info", "[%s] 清晰度变化 %s → %s（请求 %s）" %
                              (self.label, _qn_label(prev_qn) if prev_qn else "未知",
-                              _qn_label(real_qn), _qn_label(self._qn)))
+                              _qn_label(real_qn) if real_qn else "未知", _qn_label(self._qn)))
                     if self.recordings and self._rec_id:
                         try:
                             self.recordings.set_actual_qn(self._rec_id, real_qn)

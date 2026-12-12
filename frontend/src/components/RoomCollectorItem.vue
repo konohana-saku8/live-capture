@@ -60,8 +60,8 @@ const statusText = computed(() => {
 
           <span v-if="collectDyn" class="goal dyn">
             <em>动态</em>累计 <b>{{ num(room.dyns) }}</b> 条 ·
-            <template v-if="room.dyn_auto">每天 <b>{{ room.dyn_schedule || '—' }}</b> 定时拉取</template>
-            <template v-else>定时拉取已关</template>
+            <template v-if="room.dyn_next_ts">下次检查 <b>{{ fmtFull(room.dyn_next_ts) }}</b></template>
+            <template v-else>无自动检查计划</template>
             <template v-if="room.dyn_last_ts || room.dyn_last_at">
               · 上次 <b>{{ fmtFull(room.dyn_last_ts || room.dyn_last_at) }}</b>
             </template>

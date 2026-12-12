@@ -537,7 +537,7 @@ body.gated .top,body.gated main{display:none!important}
       <button class="btn sm" id="btnSaveCollect">保存开关</button>
       <span class="muted" id="collectHint"></span>
     </div>
-    <div class="hint">这些开关和「开始采集 / 停止采集」只对当前这位 up 主生效，每个采集器各开各的。定时抓取在「动态」标签里单独设置，默认关闭。</div>
+    <div class="hint">这些开关和「开始采集 / 停止采集」只对当前这位 up 主生效，每个采集器各开各的。</div>
 
     <div class="sub-tabs" id="roomSubTabs">
       <button class="sub-tab on" data-sub="live"><i></i>直播间<span class="n" id="subN-live">—</span></button>
@@ -575,14 +575,11 @@ body.gated .top,body.gated main{display:none!important}
       <div class="row">
         <button class="btn sm primary" id="btnDynFetch">立即拉取</button>
         <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--ink-2);font-size:12px">
-          <input id="dynAuto" type="checkbox"> 每天定时拉取</label>
-        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--ink-2);font-size:12px">
-          <select id="dynHour" style="width:70px"></select> 时
-          <select id="dynMinute" style="width:70px"></select> 分</label>
-        <button class="btn sm" id="btnDynSaveCfg">保存定时</button>
+          <input id="dynPoll" type="checkbox"> 全天检查</label>
+        <button class="btn sm" id="btnDynSaveCfg">保存检查设置</button>
         <input id="dynQ" type="text" placeholder="搜索动态 / 译文" style="flex:1 1 160px">
       </div>
-      <div class="hint" id="dynHint">按天展示这位 up 主的 B 站动态，可随时添加或修改译文。定时抓取是按 up 主分别设置的，默认关闭；打开后只需服务保持运行。</div>
+      <div class="hint" id="dynHint">按天展示这位 up 主的 B 站动态，可随时添加或修改译文。</div>
       <div id="dynList"></div>
     </div>
   </section>
@@ -1044,7 +1041,7 @@ function renderRooms(j){
       : '<span class="goal live"><em>直播间</em><span class="off">已关闭</span></span>';
     var goalDyn=colDyn
       ? '<span class="goal dyn"><em>动态</em>累计 <b>'+num(r.dyns)+'</b> 条 · '+
-        (r.dyn_auto?'每天 <b>'+esc(r.dyn_schedule||'—')+'</b> 定时拉取':'定时拉取已关')+
+        (r.dyn_next_ts?'下次检查 '+fmt(r.dyn_next_ts):'无自动检查计划')+
         ((r.dyn_last_ts||r.dyn_last_at)?
           ' · 上次 <b>'+fmtFull(r.dyn_last_ts||r.dyn_last_at)+'</b>':' · 还没拉过')+'</span>'
       : '<span class="goal dyn"><em>动态</em><span class="off">已关闭</span></span>';
@@ -1419,15 +1416,10 @@ function renderDynamics(j){
   S.dyn=j;
   $('subN-dyn').textContent=(j.total||0)+' 条';
   var cfg=j.config||{};
-  $('dynAuto').checked=!!cfg.dyn_auto;
-  $('dynHour').value=String(cfg.dyn_hour!=null?cfg.dyn_hour:8);
-  $('dynMinute').value=String(cfg.dyn_minute!=null?cfg.dyn_minute:0);
-  var hh=('0'+(cfg.dyn_hour!=null?cfg.dyn_hour:8)).slice(-2),
-      mm=('0'+(cfg.dyn_minute||0)).slice(-2);
+  $('dynPoll').checked=!!cfg.dyn_poll;
   // 这一位 up 主上次拉取的时间（不是别的 up 主或全局的）
   $('dynInfo').textContent='共 '+(j.total||0)+' 条 · '+
-    (cfg.dyn_last_ts?('上次拉取 '+fmt(cfg.dyn_last_ts)):'还没拉过')+
-    (cfg.dyn_auto?(' · 每天 '+hh+':'+mm+' 定时抓取'):' · 定时抓取已关');
+    (cfg.dyn_last_ts?('上次拉取 '+fmt(cfg.dyn_last_ts)):'还没拉过');
   var list=j.items||[];
   var total=j.total||0,limit=j.limit||S.dynPageSize,offset=j.offset||0;
   var pages=Math.max(1,Math.ceil(total/limit));
@@ -1786,21 +1778,15 @@ $('btnDynFetch').onclick=fetchDynamics;
 $('btnDynSaveCfg').onclick=async function(){
   var r=currentRoom();if(!r)return;
   try{
-    var hh=('0'+(parseInt($('dynHour').value,10)||0)).slice(-2);
-    var mm=('0'+(parseInt($('dynMinute').value,10)||0)).slice(-2);
-    // 定时抓取按 up 主各存一份，提交时带上这一位
     var j=await api('/api/dynamics/config',{method:'POST',body:JSON.stringify({
       room_id:r.id,
-      dyn_auto:$('dynAuto').checked,
-      dyn_hour:parseInt($('dynHour').value,10)||0,
-      dyn_minute:parseInt($('dynMinute').value,10)||0})});
+      dyn_poll:$('dynPoll').checked})});
     if(S.dyn)S.dyn.config=j.config;
     if(j.rooms)renderRooms(j.rooms);
     renderDynamics(Object.assign({items:(S.dyn&&S.dyn.items)||[],
       total:(S.dyn&&S.dyn.total)||0,status:(S.dyn&&S.dyn.status)||{},
       limit:S.dynPageSize,offset:S.dynPage*S.dynPageSize},{config:j.config}));
-    say('dynHint',(r.uname||r.label)+'：'+(j.config.dyn_auto?
-      ('每天 '+hh+':'+mm+' 自动拉取'):'已关闭定时拉取'),'ok');
+    say('dynHint','动态检查设置已保存','ok');
   }catch(e){say('dynHint','保存失败：'+e.message,'err')}
 };
 var dynQTimer=null;
@@ -1973,13 +1959,6 @@ window.addEventListener('beforeunload',function(e){
   }
 });
 function initApp(){
-  // 动态定时「时:分」下拉（0–23 时 / 0–59 分，精确到分钟）
-  var hh='';
-  for(var h=0;h<24;h++)hh+='<option value="'+h+'">'+('0'+h).slice(-2)+'</option>';
-  $('dynHour').innerHTML=hh;
-  var mi='';
-  for(var m=0;m<60;m++)mi+='<option value="'+m+'">'+('0'+m).slice(-2)+'</option>';
-  $('dynMinute').innerHTML=mi;
   loadAccounts();
   loadStatus();
   showSubTab(S.subTab,true);   // 先摆好标签与面板，数据由 showPage 拉

@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """pctools/core 的纯逻辑测试（不需要 ffmpeg，也不需要 PySide6）。"""
 import unittest
+import tempfile
+import urllib.error
+from unittest.mock import Mock, patch
 
-from pctools.core import encoder, job
+from pctools.core import api, encoder, job, verify
 from pctools.core.api import human_size
 
 
@@ -23,6 +26,11 @@ def _rec(**kw):
 
 
 class ScanTests(unittest.TestCase):
+    def test_scan_preserves_completed_parts(self):
+        rec = _rec(mp4_parts=[{"name": "real.mp4", "recompressed_at": 10}])
+        part, = job.scan(FakeClient([rec]))
+        self.assertEqual((part.status, part.path), ("skip", "real.mp4"))
+
     def test_expands_one_row_per_part(self):
         rec = _rec(mp4_parts=[
             {"path": "a.mp4", "bytes": 100, "duration_ms": 1000},
@@ -58,6 +66,14 @@ class ScanTests(unittest.TestCase):
 
 
 class PartTests(unittest.TestCase):
+    def test_same_part_is_locked_across_jobs(self):
+        with tempfile.TemporaryDirectory() as work:
+            with job._part_lock(work, 2, 1):
+                with self.assertRaises(BlockingIOError), job._part_lock(work, 2, 1):
+                    pass
+            with job._part_lock(work, 2, 1):
+                pass
+
     def test_kbps_uses_duration(self):
         part = job.Part(rec_id=1, idx=0, label="x", path="a",
                         bytes=1_000_000, duration_ms=8000)
@@ -83,6 +99,19 @@ class PartTests(unittest.TestCase):
 
 
 class EncoderTests(unittest.TestCase):
+    def test_cli_dry_does_not_run_upload_workflow(self):
+        from pctools import cli
+        client = Mock()
+        client.live.return_value = (False, [])
+        client.recordings.return_value = [_rec()]
+        with patch.object(cli.api, "connect", return_value=(client, "USB")), \
+             patch.object(cli.config, "load", return_value={}), \
+             patch.object(cli.job, "Session") as session:
+            session.return_value.stopped = False
+            self.assertEqual(cli.main(["--dry"]), 0)
+            self.assertTrue(session.return_value.run.call_args.kwargs["dry"])
+            session.return_value.prune_archive.assert_not_called()
+
     def test_quality_drops_two_for_hardware(self):
         self.assertEqual(encoder.quality("x264", 23), 23)
         self.assertEqual(encoder.quality("nvenc", 23), 21)
@@ -125,6 +154,29 @@ class HumanSizeTests(unittest.TestCase):
         self.assertEqual(human_size(1024), "1.0 KB")
         self.assertEqual(human_size(1536), "1.5 KB")
         self.assertEqual(human_size(1024 ** 3 * 2), "2.0 GB")
+
+
+class VerifyTests(unittest.TestCase):
+    def test_usb_connection_rebuilds_lost_forward(self):
+        client = api.Client("127.0.0.1:8765")
+        client.adb_port = 8765
+        response = Mock()
+        refused = urllib.error.URLError(ConnectionRefusedError(10061, "refused"))
+        with patch.object(api.urllib.request, "urlopen", side_effect=[refused, response]), \
+             patch.object(api, "adb_forward", return_value=True) as forward:
+            self.assertIs(client._open("/api/health"), response)
+            forward.assert_called_once_with(8765)
+
+    def test_incomplete_source_packet_is_not_a_displayed_frame(self):
+        info = {"duration_ms": 10000, "vcodec": "h264", "width": 1280,
+                "height": 720, "audio_channels": 2, "audio_rate": 48000}
+        with patch.object(verify.probe, "probe", return_value=info), \
+             patch.object(verify, "_compare", return_value=(0.99, 299)), \
+             patch.object(verify, "decode_count", side_effect=[(299, ""), (298, "")]):
+            options = dict(expect_duration_ms=10000, expect_frames=300,
+                           ffprobe="ffprobe", source=info)
+            self.assertTrue(verify.verify("ffmpeg", "in", "out", **options)["ok"])
+            self.assertFalse(verify.verify("ffmpeg", "in", "out", **options)["ok"])
 
 
 if __name__ == "__main__":

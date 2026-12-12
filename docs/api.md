@@ -30,7 +30,7 @@ PC ← 服务端                 {"app":"live-capture","lan_ip":"10.55.16.104","
 | `/api/gate` | `{need: bool}` 是否已设口令 |
 | `/api/status` | 采集快照：`capture{rooms[], active, counts, problems}` |
 | `/api/dashboard` | 总数 / SC 金额 / 按房间统计（含 `last_live_at`）/ 高额 SC / 最近 / 12h 时间轴 |
-| `/api/rooms` | 采集器清单，每项含开关、params、定时配置、主播资料、实时状态，以及「全局默认 + 本采集器覆盖」合并后的 `record_*` 内容开关 |
+| `/api/rooms` | 采集器清单，每项含开关、params、动态检查计划、主播资料、实时状态，以及「全局默认 + 本采集器覆盖」合并后的 `record_*` 内容开关 |
 | `/api/feed` | 内容流。参数：`room_id`、`types`（逗号分隔）、`paged=1&limit=N`（数据页默认取最新一页）、`before=<received_at>&incl=1`（数据页往上滑追加更早页）、`after=<received_at>&order=asc&incl=1`（直播增量追加新消息；`incl=1` 含游标毫秒）、`all=1`（整段一次拉取，脚本 / 预览用；单场上限 10 万条）、`since=` / `until=`（左闭右开）、`q=`（搜索） |
 | `/api/sessions` | 场次列表（`room_id`）；`with_recordings=1` 时给每个 `live` 场次挂 `recording`（录像状态 / 清晰度 / MP4 分片），见 data-model.md 的切分口径 |
 | `/api/recordings` | 录像列表：`room_id`、`from`、`to`、`state`；同时返回 `summary`（总大小 / 磁盘剩余 / 状态计数） |
@@ -38,7 +38,7 @@ PC ← 服务端                 {"app":"live-capture","lan_ip":"10.55.16.104","
 | `/api/recordings/<id>/media` | 录像文件，`part=0&kind=mp4|flv`；支持 Range（206），路径必须在 `data/recordings/<room_id>/` 下 |
 | `/api/live/flv` | 实时 FLV 同源代理（`room_id`、`qn`），给 mpegts.js 播放；同一房间最多 2 个观众 |
 | `/api/danmaku` `/api/superchats` `/api/events` | 单类数据查询（分页、按房间过滤） |
-| `/api/dynamics?mid=` | 某采集器的动态 + 该采集器的定时配置回填 |
+| `/api/dynamics?mid=` | 某采集器的动态 + 该采集器的动态检查计划回填 |
 | `/api/accounts` | 账号池（SESSDATA 掩码 + uid + profile） |
 | `/api/notify` | 推送状态：是否已配 webhook、轮询间隔、上次结果（不回显 webhook） |
 | `/api/config` | 当前配置（token 永不回显） |
@@ -55,7 +55,7 @@ PC ← 服务端                 {"app":"live-capture","lan_ip":"10.55.16.104","
 | `/api/rooms` | 添加采集器（按 **up 主 uid**，自动解析 roomid 与资料） |
 | `/api/rooms/remove` | 移除采集器（不删数据） |
 | `/api/rooms/refresh` | 重新拉取资料（标题 / 头像 / 直播状态） |
-| `/api/rooms/settings` | 改单个采集器的开关与参数。白名单键：`collect_live`、`collect_dynamics`、`live_only`、`params{}`（含 `record_danmaku`、`record_sc`、`record_events`、`record_guard`、`record_gift`、`record_red_pocket`、`record_enter`、`record_interact`、`auto_record`、`record_qn`）、`dyn_auto`、`dyn_hour`、`dyn_minute`；必须带 `room_id` |
+| `/api/rooms/settings` | 改单个采集器的开关与参数。白名单键：`collect_live`、`collect_dynamics`、`live_only`、`params{}`（含 `record_danmaku`、`record_sc`、`record_events`、`record_guard`、`record_gift`、`record_red_pocket`、`record_enter`、`record_interact`、`auto_record`、`record_qn`）；必须带 `room_id` |
 | `/api/recordings/<id>/remux` | 手动重试录像转封装 |
 | `/api/capture/start` | 启动某采集器（`{"room_id": N}`；`live_only` 且未开播会 409 拒绝） |
 | `/api/capture/stop` | 停止某采集器 |
@@ -65,7 +65,7 @@ PC ← 服务端                 {"app":"live-capture","lan_ip":"10.55.16.104","
 | `/api/dynamics/config` | 设定时抓取（必须带 `room_id`，否则 400） |
 | `/api/dynamics/trans` | 补写动态译文 |
 | `/api/dynamics/delete` | 删一条动态 |
-| `/api/notify/test` | 发一条飞书测试消息；body 可带 `webhook` / `secret` 临时覆盖配置（不保存） |
+| `/api/notify/test` | 发一条飞书测试消息；body 传 `room_id`，使用该房间已保存的渠道 |
 | `/api/accounts` | 添加账号（粘贴 cookie CSV） |
 | `/api/accounts/remove` `/api/accounts/activate` | 删除 / 启停用（空 id = 停用） |
 | `/api/config` | 保存配置（`token` / `port` 等有范围校验，非法返回 400） |

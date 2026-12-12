@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from accounts import AccountStore
-from capture import CaptureManager, WS_IMPORT_ERROR
+from capture import CaptureManager, LiveChecks, WS_IMPORT_ERROR
 from dynamics import DynamicsFetcher
 from images import EmoteProxy
 from rooms import RoomStore
@@ -88,7 +88,7 @@ class Runtime:
         self.bus = EventBus()
         self.manager = CaptureManager(self.store, self.config.get,
                                       self.logs.add, rooms=self.rooms,
-                                      publish=self.bus.publish)
+                                      publish=self.bus.publish, live_checks=LiveChecks())
         self.manager.accounts = self.accounts
         self.recordings = self.manager.recordings
         self.images = EmoteProxy()
@@ -98,8 +98,13 @@ class Runtime:
         # 开播 / 新动态推送：独立线程，分钟级轮询，和上面的定时采集互不影响
         self.notifier = NotifierScheduler(self.store, self.config, self.logs,
                                           self.rooms, self.data_dir,
+                                          live_checks=self.manager.live_checks,
                                           dynamics=self.dynamics,
                                           accounts=self.accounts)
+        self.dynamics.legacy_alert_times = {
+            int(key[4:]): as_int(value.get("dyn_pub_ts"))
+            for key, value in self.notifier.state["rooms"].items()
+            if key.startswith("dyn:") and key[4:].isdigit() and isinstance(value, dict)}
         # 首页 / 采集器页每 10 秒拉一次仪表盘；手机上一次聚合要 1-2 秒，
         # 缓存十几秒，避免重复全表扫描。数据最多晚十几秒，不影响使用。
         self._dash_lock = threading.Lock()
@@ -269,9 +274,7 @@ class Runtime:
                 counts=st.get("counts", {}),
                 dyns=(dyn_by_mid.get(as_int(room.get("uid"))) or {}).get("n", 0),
                 dyn_last_at=(dyn_by_mid.get(as_int(room.get("uid"))) or {}).get("last_at", 0),
-                dyn_schedule="%02d:%02d" % (as_int(room.get("dyn_hour"), 8),
-                                            as_int(room.get("dyn_minute"), 0)),
-                dyn_auto=bool(room.get("dyn_auto")),
+                dyn_next_ts=int((self.dynamics.next_check(room) or 0) * 1000),
                 dyn_last_ts=as_int(room.get("dyn_last_ts")),
                 last_live_at=agg.get("last_live_at", 0),
                 totals={"danmaku": agg.get("danmaku", 0),

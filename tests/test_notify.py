@@ -19,6 +19,7 @@ sys.path.insert(0, ROOT)
 
 import notify                                        # noqa: E402
 from app.notifier import NotifierScheduler            # noqa: E402
+from store import Store
 from app.settings import Config                       # noqa: E402
 
 
@@ -50,6 +51,9 @@ class _Spy:
 class _Rooms:
     def __init__(self, items):
         self.items = items
+
+    def channel(self, rid):
+        return ("https://example.invalid/" + str(rid), "")
 
     def list(self):
         return {"ok": True, "items": [dict(x) for x in self.items]}
@@ -106,15 +110,16 @@ class NotifierTest(unittest.TestCase):
                              "uname": "火羽ひのめ",
                              "notify_live": True, "notify_dynamic": True,
                              "collect_dynamics": True}]
-        self.store_rows = []
+        self.store = Store(os.path.join(self.tmp, "archive.db"))
+        self.addCleanup(self.store.db.close)
         self.briefs = []
         self.config = Config(os.path.join(self.tmp, "config.json"))
-        self.config.save({"feishu_webhook": "https://example.invalid/hook"})
+        self.rooms_items[0]["feishu_webhook_set"] = True
 
     def _make(self):
         dyn = type("D", (), {
             "pull_one": lambda _self, mid, reason="": (1, 1)})()
-        return NotifierScheduler(_Store(self.store_rows), self.config,
+        return NotifierScheduler(self.store, self.config,
                                  self.logs, _Rooms(self.rooms_items), self.tmp,
                                  dynamics=dyn, live_probe=self._probe,
                                  urlopen=self.spy)
@@ -169,11 +174,16 @@ class NotifierTest(unittest.TestCase):
 
     def test_dynamic_baseline_then_new(self):
         n = self._make()
-        self.store_rows[:] = [{"dyn_id": "1", "pub_ts": 1000, "text": "旧"}]
+        alerts = [(22748536, 0, 0)]
+        self.store.upsert_dynamics([{"id": "1", "pub_ts": 1000, "text": "旧"}], alerts)
         self.assertEqual(n.check_dynamics(), 0)
         self.assertEqual(len(self.spy.calls), 0)
-        self.store_rows[:] = [{"dyn_id": "2", "pub_ts": 2000, "text": "新动态"},
-                              {"dyn_id": "1", "pub_ts": 1000, "text": "旧"}]
+        rows = [{"id": "2", "pub_ts": 1000, "text": "新动态"}]
+        self.store.upsert_dynamics(rows, alerts)
+        self.store.upsert_dynamics(rows, alerts)
+        n.urlopen = lambda *a, **kw: (_ for _ in ()).throw(OSError("offline"))
+        self.assertEqual(n.check_dynamics(), 0)
+        n = self._make()
         self.assertEqual(n.check_dynamics(), 1)
         self.assertEqual(len(self.spy.calls), 1)
         self.assertIn("新动态", json.dumps(self.spy.calls[0], ensure_ascii=False))
@@ -181,7 +191,7 @@ class NotifierTest(unittest.TestCase):
         self.assertEqual(n.check_dynamics(), 0)
 
     def test_nothing_happens_without_webhook(self):
-        self.config.save({"feishu_webhook": ""})
+        self.rooms_items[0]["feishu_webhook_set"] = False
         n = self._make()
         n.tick()
         self.assertEqual(self.spy.calls, [])
@@ -196,14 +206,6 @@ class NotifierTest(unittest.TestCase):
         self.briefs = [{"live_status": 1, "live_time": 100,
                         "uname": "x", "title": "y"}]
         self.assertEqual(again.check_live(), 0)   # 同一场不重复推
-
-
-class _Store:
-    def __init__(self, rows):
-        self.rows = rows
-
-    def list_dynamics(self, limit=20, mid=0):
-        return len(self.rows), list(self.rows)[:limit]
 
 
 if __name__ == "__main__":

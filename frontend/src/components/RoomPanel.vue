@@ -4,9 +4,10 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { bytes as fmtBytes, dur, fmtFull, isHttpUrl, num, qnLabel } from '@/lib/format'
 import {
-  controlCapture, hint, saveCollect, saveDynConfig, state,
+  controlCapture, loadRooms, hint, saveCollect, saveDynConfig, state,
 } from '@/stores/app'
-import type { Room } from '@/types'
+import type { DynamicWindow, LiveWindow, Room } from '@/types'
+import { postJson } from '@/api/client'
 import CdnImg from './CdnImg.vue'
 
 const props = defineProps<{ room: Room }>()
@@ -27,16 +28,70 @@ const recInteract = ref(true)
 const busy = ref(false)
 /** 推送开关：开播 / 新动态，按 up 主保存，默认开。 */
 const notifyLive = ref(true)
+const windowsEnabled = ref(false)
+const livePoll = ref(true)
+const liveInterval = ref(0)
+const windows = ref<(LiveWindow & { once: boolean; key: number })[]>([])
+let windowKey = 0
+function addWindow() {
+  windows.value.push({ key: ++windowKey, start: '23:50', end: '00:45', seconds: 30, date: '', once: false })
+}
+const dynPoll = ref(false)
+const dynInterval = ref(0)
+const dynWindows = ref<(DynamicWindow & { key: number; once: boolean })[]>([])
+const checking = ref(false)
+async function checkDynamic() {
+  checking.value = true
+  try {
+    const j = await postJson('/api/dynamics/fetch', { room_id: props.room.id, mid: props.room.uid })
+    hint('sched', j.message, 'ok')
+    await loadRooms()
+  } catch (e: any) {
+    hint('sched', e.message, 'err')
+  } finally {
+    checking.value = false
+  }
+}
 const notifyDyn = ref(true)
+const hook = ref('')
+const secret = ref('')
+const clearSignature = ref(false)
+const channelMessage = ref('')
+const channelBusy = ref(false)
+
+async function updateChannel(action: 'save' | 'remove' | 'test') {
+  const room = props.room
+  channelBusy.value = true
+  try {
+    if (action === 'test') {
+      await postJson('/api/notify/test', { room_id: room.id })
+    } else {
+      const patch: Record<string, unknown> = {
+        notify_live: notifyLive.value,
+      }
+      if (hook.value.trim() || action === 'remove')
+        patch.feishu_webhook = action === 'remove' ? '' : hook.value.trim()
+      if (secret.value.trim() || clearSignature.value || action === 'remove')
+        patch.feishu_secret = clearSignature.value || action === 'remove' ? '' : secret.value.trim()
+      await saveCollect(room, patch)
+    }
+    if (props.room.id === room.id) {
+      channelMessage.value = action === 'test' ? '测试消息已发送' : '通知配置已保存'
+      if (action !== 'test') {
+        hook.value = ''
+        secret.value = ''
+        clearSignature.value = false
+      }
+    }
+  } catch (err: any) {
+    if (props.room.id === room.id) channelMessage.value = err.message
+  } finally {
+    channelBusy.value = false
+  }
+}
 
 /** 动态定时：按当前 up 主保存，和采集开关一起放在采集器页。 */
-const dynAuto = ref(false)
-const dynHour = ref(8)
-const dynMinute = ref(0)
 const schedBusy = ref(false)
-const hourOptions = Array.from({ length: 24 }, (_, i) => i)
-const minuteOptions = Array.from({ length: 60 }, (_, i) => i)
-const pad = (n: number) => ('0' + n).slice(-2)
 
 /** 两个保存按钮共用的即时反馈（'ok' / 'err' / ''）。 */
 const savedWhich = ref('')
@@ -144,6 +199,10 @@ const liveHintText = computed(() => {
 
 // 只在切换采集器时回填，避免 4 秒轮询把用户刚勾的选项覆盖掉
 watch(() => props.room.id, () => {
+  hook.value = ''
+  secret.value = ''
+  clearSignature.value = false
+  channelMessage.value = ''
   colLive.value = props.room.collect_live !== false
   colDyn.value = props.room.collect_dynamics !== false
   colOnly.value = props.room.live_only === true
@@ -159,11 +218,14 @@ watch(() => props.room.id, () => {
   recEnter.value = props.room.record_enter === true
   recInteract.value = props.room.record_interact !== false
   // 定时抓取按 up 主存，服务端已经合并成这一位的值
-  dynAuto.value = props.room.dyn_auto === true
-  const sched = String(props.room.dyn_schedule || '08:00').split(':')
-  dynHour.value = Number(sched[0]) || 0
-  dynMinute.value = Number(sched[1]) || 0
   notifyLive.value = props.room.notify_live !== false
+  livePoll.value = props.room.live_poll !== false
+  liveInterval.value = props.room.live_interval || 0
+  windowsEnabled.value = !!props.room.live_windows_enabled
+  windows.value = (props.room.live_windows || []).map(w => ({ ...w, once: !!w.date, key: ++windowKey }))
+  dynPoll.value = !!props.room.dyn_poll
+  dynInterval.value = props.room.dyn_interval || 0
+  dynWindows.value = (props.room.dyn_windows || []).map(w => ({ ...w, once: !!w.date, key: ++windowKey }))
   notifyDyn.value = props.room.notify_dynamic !== false
 }, { immediate: true })
 
@@ -195,9 +257,16 @@ async function toggleCapture() {
 async function doSaveCollect() {
   try {
     const only = colLive.value && colOnly.value
+    if (windows.value.some(w => w.once && !w.date)) throw new Error('请为一次性时段选择开始日期')
     const j = await saveCollect(props.room, {
       collect_live: colLive.value,
       live_only: only,
+      live_windows_enabled: windowsEnabled.value,
+      live_poll: livePoll.value,
+      live_interval: Number(liveInterval.value),
+      live_windows: windows.value.map(w => ({
+        start: w.start, end: w.end, seconds: w.seconds, date: w.once ? w.date : '',
+      })),
       auto_record: colLive.value && autoRec.value,
       record_qn: recQn.value,
       record_danmaku: recDanmaku.value,
@@ -208,7 +277,6 @@ async function doSaveCollect() {
       record_red_pocket: recRedPocket.value,
       record_enter: recEnter.value,
       record_interact: recInteract.value,
-      notify_live: notifyLive.value,
     })
     hint('collect', '直播配置已保存：' + (colLive.value ? '采集直播间' : '不采直播间') +
       (only ? '（只在开播时）' : '') + ' · ' + contentText.value +
@@ -231,7 +299,6 @@ async function doSaveCollect() {
       recRedPocket.value = p.record_red_pocket !== false
       recEnter.value = p.record_enter === true
       recInteract.value = p.record_interact !== false
-      notifyLive.value = j.room.notify_live !== false
     }
   } catch (e: any) {
     hint('collect', '保存失败：' + e.message, 'err')
@@ -243,22 +310,19 @@ async function saveSchedule() {
   if (schedBusy.value) return
   schedBusy.value = true
   try {
-    const j = await saveDynConfig(props.room, colDyn.value, dynAuto.value, dynHour.value, dynMinute.value, notifyDyn.value)
-    const c = j.config || {}
-    hint('sched', (props.room.uname || props.room.label) + '：' +
-      (colDyn.value ? '采集动态' : '不采动态') + ' · ' +
-      (c.dyn_auto ? '每天 ' + pad(Number(c.dyn_hour) || 0) + ':' + pad(Number(c.dyn_minute) || 0) + ' 定时拉取'
-        : '定时未开启'), 'ok')
-    if (c) {
-      if (typeof c.collect_dynamics === 'boolean') colDyn.value = c.collect_dynamics
-      dynAuto.value = !!c.dyn_auto
-      dynHour.value = Number(c.dyn_hour) || 0
-      dynMinute.value = Number(c.dyn_minute) || 0
-      if (j.room) notifyDyn.value = j.room.notify_dynamic !== false
-    }
+    if (dynWindows.value.some(w => w.once && !w.date)) throw new Error('请为一次性动态时段选择开始日期')
+    await saveDynConfig(props.room, colDyn.value, {
+      dyn_poll: dynPoll.value, dyn_interval: Number(dynInterval.value),
+      dyn_windows: dynWindows.value.map(w => ({
+        start: w.start, end: w.end, seconds: w.seconds, date: w.once ? w.date : '',
+        stop_after_new: !!w.stop_after_new,
+      })),
+      notify_dynamic: notifyDyn.value,
+    })
+    hint('sched', '动态检查设置已保存', 'ok')
     flashSaved('sched')
   } catch (e: any) {
-    hint('sched', '保存定时失败：' + e.message, 'err')
+    hint('sched', '保存动态设置失败：' + e.message, 'err')
     flashSaved('sched-err')
   } finally {
     schedBusy.value = false
@@ -360,11 +424,31 @@ async function saveSchedule() {
               <option :value="80">360P</option>
             </select>
           </label>
-          <label title="这位 up 主开播时推送到飞书（需在配置页填 webhook）">
-            <input v-model="notifyLive" type="checkbox"> 开播推送
-          </label>
         </div>
 
+        <div class="collect-row sub">
+          <label><input v-model="livePoll" type="checkbox"> 全天检测</label>
+          <label v-if="livePoll">每 <input v-model.number="liveInterval" type="number" min="0" max="3600" style="width:72px"> 秒（0 跟随全局，当前 {{ state.cfg?.notify_live_seconds || 60 }} 秒）</label>
+        </div>
+        <div class="collect-row sub">
+          <label><input v-model="windowsEnabled" type="checkbox"> 配置开播检测时段（北京时间）</label>
+        </div>
+        <div v-if="!livePoll && !windowsEnabled" class="hint">自动开播检测已关闭，保存后生效。</div>
+        <template v-if="windowsEnabled">
+          <div v-for="(w, i) in windows" :key="w.key" class="collect-row sub">
+            <label>开始 <input v-model="w.start" type="time"></label>
+            <label>{{ w.end < w.start ? '次日结束' : '结束' }} <input v-model="w.end" type="time"></label>
+            <label>每 <input v-model.number="w.seconds" type="number" min="20" max="3600" style="width:66px"> 秒检测</label>
+            <label><input v-model="w.once" type="checkbox"> 仅一次</label>
+            <label v-if="w.once">开始日期 <input v-model="w.date" type="date"></label>
+            <span v-else class="muted">每天</span>
+            <button type="button" class="btn sm" @click="windows.splice(i, 1)">移除</button>
+          </div>
+          <div class="collect-row sub">
+            <button type="button" class="btn sm" @click="addWindow">添加检测时段</button>
+            <span class="muted">{{ livePoll ? '全天与时段重叠时取最短间隔。' : windows.length ? '时段外暂停检测，已开播的场次继续采集到下播。' : '保存空列表会暂停所有自动开播检测。' }}</span>
+          </div>
+        </template>
         <div class="collect-row sub">
           <span class="lab">直播内容</span>
           <label><input v-model="recDanmaku" type="checkbox" :disabled="!colLive"> 弹幕</label>
@@ -402,35 +486,61 @@ async function saveSchedule() {
       <div class="cfg-block dyn">
         <h3><span class="cfg-dot"></span>动态 <small>up 主动态</small></h3>
         <div class="collect-row">
-          <label><input v-model="colDyn" type="checkbox"> up 主动态</label>
-          <label title="这位 up 主发新动态时推送到飞书（需在配置页填 webhook）">
-            <input v-model="notifyDyn" type="checkbox" :disabled="!colDyn"> 新动态推送
-          </label>
+          <label><input v-model="colDyn" type="checkbox"> 采集动态</label>
+          <label><input v-model="notifyDyn" type="checkbox" :disabled="!colDyn"> 新动态提醒</label>
+          <span class="muted">{{ room.feishu_webhook_set ? '发送到本房间飞书群' : '本房间尚未配置飞书渠道' }}</span>
+        </div>
+        <div class="collect-row sub">
+          <label><input v-model="dynPoll" type="checkbox" :disabled="!colDyn"> 全天检查</label>
+          <label v-if="dynPoll">每 <input v-model.number="dynInterval" type="number" min="0" max="3600" style="width:72px"> 秒（0 跟随全局，当前 {{ state.cfg?.notify_dyn_seconds || 300 }} 秒）</label>
+        </div>
+        <div v-for="(w,i) in dynWindows" :key="w.key" class="collect-row sub">
+          <input v-model="w.start" type="time" aria-label="时段开始"> 至
+          <input v-model="w.end" type="time" aria-label="时段结束">
+          <label>每 <input v-model.number="w.seconds" type="number" min="60" max="3600" style="width:72px"> 秒</label>
+          <label><input v-model="w.once" type="checkbox"> 仅一次</label>
+          <label v-if="w.once">开始日期 <input v-model="w.date" type="date"></label>
+          <span v-else class="muted">每天</span>
+          <label><input v-model="w.stop_after_new" type="checkbox"> 发现新动态后结束本次时段</label>
+          <button class="btn sm" @click="dynWindows.splice(i,1)">移除</button>
+        </div>
+        <div class="collect-row sub">
+          <button class="btn sm" :disabled="!colDyn" @click="dynWindows.push({key: ++windowKey, start:'00:00', end:'02:00', seconds:60, date:'', once:false})">添加检查时段</button>
+          <span class="muted">北京时间，时段重叠时取最短间隔</span>
         </div>
         <div class="collect-row sub sched-row">
-          <span class="lab">定时拉取</span>
-          <label><input v-model="dynAuto" type="checkbox" :disabled="!colDyn"> 每天定时拉取</label>
-          <label>
-            <select v-model.number="dynHour" :disabled="!colDyn || !dynAuto" style="width:66px">
-              <option v-for="h in hourOptions" :key="h" :value="h">{{ pad(h) }}</option>
-            </select> 时
-            <select v-model.number="dynMinute" :disabled="!colDyn || !dynAuto" style="width:66px">
-              <option v-for="m in minuteOptions" :key="m" :value="m">{{ pad(m) }}</option>
-            </select> 分
-          </label>
-          <button class="btn sm" :disabled="!colDyn || schedBusy"
+          <button class="btn sm" :disabled="schedBusy"
                   :class="savedWhich === 'sched' ? 'ok' : savedWhich === 'sched-err' ? 'err' : ''"
                   @click="saveSchedule">
             {{ schedBusy ? '保存中…' : savedWhich === 'sched' ? '✓ 已保存' : savedWhich === 'sched-err' ? '保存失败' : '保存动态设置' }}
           </button>
-          <span class="muted">{{ dynAuto ? '每天 ' + pad(dynHour) + ':' + pad(dynMinute) : '未开启' }}</span>
         </div>
         <div class="hint" :class="state.hints.sched.kind">{{ state.hints.sched.msg }}</div>
         <div class="hint">
-          动态开关与定时按当前 up 主分别保存；开启后只要服务保持运行，到点就会自动抓取。
+          上次成功 {{ room.dyn_last_ts ? fmtFull(room.dyn_last_ts) : '暂无记录' }} · 下次检查 {{ room.dyn_next_ts ? fmtFull(room.dyn_next_ts) : '无计划' }}
+          <button class="btn sm" :disabled="checking || !room.uid" @click="checkDynamic">{{ checking ? '检查中…' : '立即检查' }}</button>
         </div>
       </div>
 
+      <div class="cfg-block">
+        <h3><span class="cfg-dot"></span>飞书通知</h3>
+        <div class="collect-row">
+          <label><input v-model="notifyLive" type="checkbox"> 开播提醒</label>
+        </div>
+        <div class="collect-row">
+          <label>Webhook <input v-model="hook" type="password" autocomplete="off"
+            :placeholder="room.feishu_webhook_set ? '已设置，留空保留' : '本直播间的机器人地址'"></label>
+          <label>签名密钥 <input v-model="secret" type="password" autocomplete="off" :disabled="clearSignature"
+            :placeholder="room.feishu_secret_set ? '已设置，留空保留' : '可选'"></label>
+          <label v-if="room.feishu_secret_set"><input v-model="clearSignature" type="checkbox"> 清除签名</label>
+        </div>
+        <div class="collect-row">
+          <button class="btn sm" :disabled="channelBusy" @click="updateChannel('save')">保存通知配置</button>
+          <button class="btn sm" :disabled="channelBusy || !room.feishu_webhook_set || !!hook || !!secret || clearSignature" @click="updateChannel('test')">测试已保存的渠道</button>
+          <button v-if="room.feishu_webhook_set" class="btn sm" :disabled="channelBusy" @click="updateChannel('remove')">移除本房间渠道</button>
+          <span role="status">{{ channelMessage }}</span>
+        </div>
+      </div>
     </template>
   </section>
 </template>

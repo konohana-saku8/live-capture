@@ -12,6 +12,9 @@ import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -47,6 +50,22 @@ class FlaskApiTest(unittest.TestCase):
                                           resp.get_data(as_text=True)[:200]))
 
     # ---------- GET ----------
+
+    def test_concurrent_calendar_loads_share_one_initial_scan(self):
+        store = self.rt.store
+        gate = Barrier(6)
+
+        def load(i):
+            gate.wait(timeout=10)
+            row = store._q("SELECT ? AS value", (i,), one=True)
+            with self.app.test_client() as client:
+                response = client.get("/api/sessions?room_id=123&with_recordings=1")
+            return row["value"], response.status_code
+
+        with patch.object(store, "_live_segments", wraps=store._live_segments) as scan:
+            with ThreadPoolExecutor(6) as pool:
+                self.assertEqual(list(pool.map(load, range(6))), [(i, 200) for i in range(6)])
+            scan.assert_called_once_with(123)
 
     def test_public_endpoints(self):
         for path in ("/api/health", "/api/gate"):
@@ -97,12 +116,17 @@ class FlaskApiTest(unittest.TestCase):
         self.assertNotEqual(cfg["token"], "topsecret9")
 
     def test_feishu_webhook_is_masked(self):
-        resp = self.post("/api/config",
-                         {"feishu_webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/abcdef"})
-        self.assertStatus(resp, 200, "保存 webhook")
-        cfg = self.get("/api/config").get_json()["config"]
-        self.assertTrue(cfg["feishu_webhook_set"])
-        self.assertNotIn("abcdef", cfg["feishu_webhook"])
+        self.rt.rooms.add(123)
+        self.rt.rooms.add(456)
+        hook = "https://open.feishu.cn/open-apis/bot/v2/hook/abcdef"
+        resp = self.post("/api/rooms/settings", {"room_id": 123, "params": {
+            "feishu_webhook": hook, "feishu_secret": "test-signature"}})
+        self.assertStatus(resp, 200, "保存房间 webhook")
+        self.assertNotIn("abcdef", resp.get_data(as_text=True))
+        self.assertNotIn("test-signature", resp.get_data(as_text=True))
+        self.assertTrue(resp.get_json()["room"]["feishu_webhook_set"])
+        self.assertEqual(self.rt.rooms.channel(456), ("", ""))
+        self.assertNotIn("feishu_webhook", self.get("/api/config").get_json()["config"])
         # 通知状态能反映「已配置」
         status = self.get("/api/notify").get_json()["status"]
         self.assertTrue(status["enabled"])
@@ -143,6 +167,20 @@ class FlaskApiTest(unittest.TestCase):
         self.assertTrue(data["room"]["params"]["auto_record"])
         room = next(x for x in data["rooms"]["items"] if x["id"] == item["id"])
         self.assertTrue(room["auto_record"])
+
+    def test_live_windows_save_and_reload(self):
+        from rooms import RoomStore
+        item, _ = self.rt.rooms.add(12345, "窗口测试", {})
+        window = dict(start="22:00", end="00:30", seconds=120, date="2026-12-12")
+        settings = dict(live_windows_enabled=True, live_windows=[window])
+        def save(params):
+            return self.post("/api/rooms/settings", {"room_id": item["id"], "params": params})
+        self.assertStatus(save(settings), 200)
+        self.assertStatus(save({"live_windows": [dict(window, seconds=1)]}), 400)
+        saved = RoomStore(self.rt.rooms.path).get(item["id"])
+        self.assertTrue(saved["live_windows_enabled"])
+        self.assertEqual(saved["live_windows"], [window])
+        self.assertStatus(save({"live_windows": []}), 200)
 
     def test_record_qn_validation(self):
         item, _ = self.rt.rooms.add(22749010, "清晰度测试", {})

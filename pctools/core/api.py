@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import errno
 import os
 import shutil
 import subprocess
@@ -36,11 +38,12 @@ class Client:
             self.host = "http://" + self.host
         self.token = token or ""
         self.timeout = timeout
+        self.adb_port = None
 
     # ---------- 底层 ----------
 
     def _open(self, path: str, headers: dict | None = None, data=None,
-              method: str | None = None, timeout: int | None = None):
+              method: str | None = None, timeout: int | None = None, reconnect=True):
         url = self.host + path
         hdrs = dict(headers or {})
         if self.token:
@@ -61,6 +64,9 @@ class Client:
                 msg = body[:200].decode("utf-8", "replace")
             raise ApiError(msg or ("HTTP %d" % exc.code), exc.code)
         except urllib.error.URLError as exc:
+            refused = getattr(exc.reason, "errno", None) in (errno.ECONNREFUSED, 10061)
+            if reconnect and refused and self.adb_port and adb_forward(self.adb_port):
+                return self._open(path, headers, data, method, timeout, reconnect=False)
             raise ApiError("连不上 %s：%s" % (self.host, exc.reason))
 
     def _json(self, path: str, **kw) -> dict:
@@ -79,15 +85,12 @@ class Client:
             return False
 
     def recordings(self, room_id: int = 0) -> list[dict]:
-        q = "?room_id=%d" % room_id if room_id else ""
+        q = "?room_id=%d" % room_id if room_id else "?scope=all"
         return self._json("/api/recordings" + q).get("items") or []
 
     def live(self) -> tuple[bool, list[str]]:
         """返回 ``(是否有房间在播, 在播的房间名)``。"""
-        try:
-            data = self._json("/api/dashboard")
-        except ApiError:
-            return False, []
+        data = self._json("/api/dashboard")
         rooms = data.get("rooms") or {}
         # 实际结构是 {"active": 1, "items": [...]}；早先版本直接给列表
         items = rooms.get("items") if isinstance(rooms, dict) else rooms
@@ -107,7 +110,7 @@ class Client:
         return "/api/recordings/%d/media?kind=mp4&part=%d" % (rec_id, part)
 
     def incoming(self, rec_id: int, part: int) -> dict:
-        return self._json("/api/recordings/%d/parts/%d/incoming" % (rec_id, part))
+        return self._json("/api/recordings/%d/parts/%d/incoming?checksum=1" % (rec_id, part))
 
     # ---------- 下载 ----------
 
@@ -115,8 +118,29 @@ class Client:
                  on_progress=None, stop=None) -> str:
         """Range 续传下载到 ``dest``；已存在的部分不会重下。"""
         have = os.path.getsize(dest) if os.path.exists(dest) else 0
-        headers = {"Range": "bytes=%d-" % have} if have else {}
-        with self._open(self.part_url(rec_id, part), headers=headers,
+        url = self.part_url(rec_id, part)
+        with self._open(url, method="HEAD") as resp:
+            tag = resp.headers.get("ETag")
+            size = int(resp.headers["Content-Length"])
+        stamp = dest + ".etag"
+        identity = self.host + url + " " + str(tag)
+        if have and tag and os.path.isfile(stamp):
+            with open(stamp, encoding="utf-8") as fh:
+                if fh.read() != identity:
+                    have = 0
+        else:
+            have = 0
+        if have == size and size:
+            return dest
+        if have > size:
+            have = 0
+        if not have:
+            with open(dest, "wb"):
+                pass
+        with open(stamp, "w", encoding="utf-8") as fh:
+            fh.write(identity)
+        headers = {"Range": "bytes=%d-" % have, "If-Range": tag} if have else {}
+        with self._open(url, headers=headers,
                         timeout=120) as resp:
             if resp.status != 206:      # 服务端不支持 Range，只能重下
                 have = 0
@@ -135,19 +159,34 @@ class Client:
                     done += len(chunk)
                     if on_progress:
                         on_progress(done, total)
+        if done != size or (tag and resp.headers.get("ETag") != tag):
+            raise ApiError("源分片已变化或下载未完成，请重试")
         return dest
 
     # ---------- 上传 ----------
 
     def upload(self, rec_id: int, part: int, path: str, chunk_mb: int = 8,
-               on_progress=None, stop=None) -> dict:
+               on_progress=None, stop=None, source_etag=None) -> dict:
         """分块上传后直接 commit，返回服务端的 commit 结果。"""
         total = os.path.getsize(path)
-        chunk_bytes = max(1, int(chunk_mb)) * 1024 * 1024
-        offset = int(self.incoming(rec_id, part).get("offset") or 0)
-        if offset > total:              # 脏数据（比如换了文件），清掉重来
-            self.abort(rec_id, part)
-            offset = 0
+        with open(path, "rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        chunk_bytes = min(8, max(1, int(chunk_mb))) * 1024 * 1024
+        remote = self.incoming(rec_id, part)
+        offset = int(remote.get("offset") or 0)
+        if offset:
+            prefix = hashlib.sha256()
+            with open(path, "rb") as fh:
+                remaining = min(offset, total)
+                while remaining:
+                    block = fh.read(min(remaining, 1024 * 1024))
+                    if not block:
+                        raise ApiError("上传文件在传输期间发生变化")
+                    prefix.update(block)
+                    remaining -= len(block)
+            if offset > total or prefix.hexdigest() != remote.get("sha256"):
+                self._post("/api/recordings/%d/parts/%d/abort" % (rec_id, part))
+                offset = 0
         with open(path, "rb") as fh:
             while offset < total:
                 if stop and stop():
@@ -156,21 +195,24 @@ class Client:
                 blob = fh.read(chunk_bytes)
                 if not blob:
                     break
-                try:
-                    data = self._post(
-                        "/api/recordings/%d/parts/%d/upload" % (rec_id, part),
-                        data=blob,
-                        headers={"X-Chunk-Offset": str(offset),
-                                 "Content-Type": "application/octet-stream"})
-                    offset = int(data.get("offset") or (offset + len(blob)))
-                except ApiError as exc:
-                    if exc.status != 409:
-                        raise
-                    offset = int(self.incoming(rec_id, part).get("offset") or 0)
+                data = self._post(
+                    "/api/recordings/%d/parts/%d/upload" % (rec_id, part),
+                    data=blob,
+                    headers={"X-Chunk-Offset": str(offset),
+                             "Content-Type": "application/octet-stream"})
+                received = int(data["offset"])
+                if not offset < received <= offset + len(blob):
+                    raise ApiError("上传偏移无效，请重试")
+                offset = received
                 if on_progress:
                     on_progress(offset, total)
+        if stop and stop():
+            raise Aborted("已停止")
+        headers = {"X-Total-Size": str(total), "X-Content-SHA256": digest}
+        if source_etag:
+            headers["If-Match"] = source_etag
         return self._post("/api/recordings/%d/parts/%d/commit" % (rec_id, part),
-                          headers={"X-Total-Size": str(total)})
+                          headers=headers)
 
     def abort(self, rec_id: int, part: int) -> None:
         try:
@@ -210,6 +252,7 @@ def connect(host: str, fallback: str = "", token: str = "") -> tuple[Client, str
     if host.startswith("127.0.0.1") or host.startswith("localhost"):
         if adb_forward(port):
             client = Client(host, token)
+            client.adb_port = port
             if client.health():
                 return client, "adb（USB）"
             tried.append(host)

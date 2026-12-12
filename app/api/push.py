@@ -20,12 +20,9 @@ def notify_status():
 
 @bp.post("/notify/test")
 def notify_test():
-    """发一条测试消息；body 里可临时带 webhook / secret 覆盖配置（不保存）。"""
     r = rt()
     data = body()
-    cfg = r.config.get()
-    webhook = str(data.get("webhook") or cfg.get("feishu_webhook") or "").strip()
-    secret = str(data.get("secret") or cfg.get("feishu_secret") or "").strip()
+    webhook, secret = r.rooms.channel(data.get("room_id"))
     if not webhook:
         raise ApiError("还没有配置飞书 webhook")
     try:

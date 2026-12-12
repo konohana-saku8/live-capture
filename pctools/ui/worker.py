@@ -58,8 +58,9 @@ class ScanWorker(QThread):
 
         try:
             live, names = client.live()
-        except api.ApiError:
-            live, names = False, []
+        except api.ApiError as exc:
+            self.failed.emit(str(exc))
+            return
         self.live.emit(live, names)
         if live:
             self.log.emit("warn", "当前有直播在进行：%s" % "、".join(names))
@@ -128,7 +129,11 @@ class RunWorker(QThread):
                 break
             # 开播守卫：每片开始前确认一次，在播就停在片边界，不留半截文件
             if self.cfg.get("pause_when_live", True):
-                live, names = self.client.live()
+                try:
+                    live, names = self.client.live()
+                except api.ApiError as exc:
+                    self.blocked.emit(str(exc))
+                    break
                 if live:
                     msg = "直播中（%s），结束后再操作" % "、".join(names)
                     self.log.emit("warn", msg)
@@ -152,4 +157,6 @@ class RunWorker(QThread):
             if self._stop:
                 break
 
+        if not self.dry and saved:
+            self.session.prune_archive()
         self.finished_all.emit(count, saved)

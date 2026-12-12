@@ -58,7 +58,20 @@ export interface RoomTotal {
   last_at?: number
 }
 
+export interface LiveWindow {
+  start: string
+  end: string
+  date: string
+  seconds: number
+}
+
+export interface DynamicWindow extends LiveWindow {
+  stop_after_new?: boolean
+}
+
 export interface Room {
+  feishu_webhook_set?: boolean
+  feishu_secret_set?: boolean
   id: number
   uid?: number
   label?: string
@@ -69,6 +82,10 @@ export interface Room {
   waiting?: boolean
   live_status?: number
   live_only?: boolean
+  live_windows_enabled?: boolean
+  live_poll?: boolean
+  live_interval?: number
+  live_windows?: LiveWindow[]
   auto_record?: boolean
   recording?: boolean
   record_started_at?: number
@@ -107,10 +124,12 @@ export interface Room {
   } | null
   dyns?: number
   dyn_last_at?: number
-  dyn_schedule?: string
-  dyn_auto?: boolean
   dyn_last_ts?: number
   notify_live?: boolean
+  dyn_poll?: boolean
+  dyn_interval?: number
+  dyn_windows?: DynamicWindow[]
+  dyn_next_ts?: number
   notify_dynamic?: boolean
   last_live_at?: number
   totals?: RoomTotal
@@ -216,9 +235,6 @@ export interface Dynamics {
 }
 
 export interface DynConfig {
-  dyn_auto: boolean
-  dyn_hour: number
-  dyn_minute: number
   dyn_last_ts: number
   collect_dynamics?: boolean
 }
@@ -332,8 +348,6 @@ export interface ConfigPayload {
   record_interact?: boolean
   token_set?: boolean
   token?: string
-  feishu_webhook_set?: boolean
-  feishu_secret_set?: boolean
   notify_live_seconds?: number
   notify_dyn_seconds?: number
 }

@@ -7,16 +7,37 @@
 """
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 import shutil
 import time
 from dataclasses import dataclass, field
+from contextlib import contextmanager
 
 from . import config, encoder, probe, verify
 from .api import Aborted, ApiError, Client, human_size
 
 SAMPLE_SECONDS = 30
 MIN_SAVING = 0.15          # 预计只省 15% 以内就别折腾了
+
+
+@contextmanager
+def _part_lock(work: str, rec_id: int, idx: int):
+    locks = Path(work, ".locks")
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / ("%d_%d.lock" % (rec_id, idx))).open("a+b") as fh:
+        fh.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise BlockingIOError("另一个任务正在处理这个分片") from exc
+        yield
 
 
 @dataclass
@@ -75,11 +96,14 @@ def scan(client: Client, min_kbps: int = 0, min_bytes: int = 0) -> list[Part]:
         for idx, item in enumerate(rec.get("mp4_parts") or []):
             p = Part(rec_id=int(rec.get("id") or 0), idx=idx,
                      label=rec.get("label") or "",
-                     path=item.get("path") or "",
+                     path=item.get("name") or item.get("path") or "",
                      bytes=int(item.get("bytes") or 0),
                      duration_ms=int(item.get("duration_ms") or 0),
                      started_at=int(rec.get("started_at") or 0))
-            if min_bytes and p.bytes < min_bytes:
+            if item.get("recompressed_at"):
+                p.status = "skip"
+                p.message = "已压缩"
+            elif min_bytes and p.bytes < min_bytes:
                 p.status = "skip"
                 p.message = "只有 %s，压了省不下多少" % human_size(p.bytes)
             elif min_kbps and p.kbps and p.kbps < min_kbps:
@@ -117,7 +141,7 @@ class Session:
             return "没找到 ffmpeg。" + config.vendor_hint()
         if not self.encoders:
             return "ffmpeg 里没有可用的 h264 编码器，换一个完整 build"
-        return "%s（%s）" % (self.encoders[0], encoder.LABELS.get(self.kind, ""))
+        return "%s（%s）" % (self.kind, encoder.LABELS.get(self.kind, ""))
 
     def _dir(self, part: Part) -> str:
         d = os.path.join(self.work, str(part.rec_id), "p%d" % part.idx)
@@ -128,6 +152,16 @@ class Session:
 
     def run(self, part: Part, on_step=None, dry: bool = False) -> Part:
         """跑完一片的完整链路；``dry`` 只下载 + 试算，不编码也不回传。"""
+        try:
+            with _part_lock(self.work, part.rec_id, part.idx):
+                return self._run_locked(part, on_step, dry)
+        except OSError as exc:
+            part.status = "failed"
+            part.message = str(exc)
+            self.log("error", "%s：%s" % (part.title, exc))
+            return part
+
+    def _run_locked(self, part, on_step, dry):
         def step(name: str, ratio: float = -1.0):
             part.status = name
             if ratio >= 0:
@@ -138,7 +172,7 @@ class Session:
         try:
             if not self.ready:
                 raise RuntimeError(self.describe())
-            if part.status == "skip":
+            if part.status in ("skip", "done"):
                 return part
 
             d = self._dir(part)
@@ -150,6 +184,8 @@ class Session:
                                  on_progress=lambda a, b: on_step and on_step(part, "下载", a / b if b else 0),
                                  stop=lambda: self.stopped)
             part.info = probe.probe(self.ffprobe, src)
+            if part.info["bytes"] != part.bytes:
+                raise RuntimeError("源分片大小已变化，请刷新清单")
             self.log("info", "%s：%s，源 %s" % (
                 part.title, probe.summary(part.info), human_size(part.info["bytes"])))
 
@@ -157,14 +193,16 @@ class Session:
             if part.info["duration_ms"] > SAMPLE_SECONDS * 2 * 1000:
                 step("试算", 0.0)
                 sample = os.path.join(d, "sample.mp4")
-                start = max(0, part.info["duration_ms"] // 2000 - SAMPLE_SECONDS * 500)
+                start = max(0, (part.info["duration_ms"] - SAMPLE_SECONDS * 1000) // 2)
                 cmd = encoder.sample_cmd(
                     self.ffmpeg, src, sample, start=start // 1000,
                     seconds=SAMPLE_SECONDS, encoder=self.kind,
                     crf=int(self.cfg["crf"]),
                     max_bitrate=int(self.cfg["max_bitrate"]),
                     audio_bitrate=int(self.cfg["audio_bitrate"]))
-                code, err = encoder.run(cmd, SAMPLE_SECONDS * 1000, None)
+                code, err = encoder.run(cmd, SAMPLE_SECONDS * 1000, None, self._holder)
+                if self.stopped:
+                    raise Aborted("已停止")
                 if code != 0:
                     raise RuntimeError("试算失败：%s" % (err.splitlines()[-1][:160] if err else code))
                 got = os.path.getsize(sample)
@@ -177,7 +215,7 @@ class Session:
                     part.status = "skip"
                     part.message = "试算只能省 %.0f%%，不压" % (part.saving_ratio * 100)
                     self.log("warn", "%s：%s" % (part.title, part.message))
-                    self._cleanup(d, keep_src=True)
+                    self._cleanup(d)
                     return part
                 self.log("info", "%s：预计 %.1f MB → %.1f MB（省 %.0f%%）" % (
                     part.title, part.bytes / 1048576.0,
@@ -191,43 +229,70 @@ class Session:
                 else:
                     part.message = "片段太短，未试算"
                 self.log("info", "%s：%s" % (part.title, part.message))
-                self._cleanup(d, keep_src=False)
+                self._cleanup(d)
                 return part
 
-            step("编码", 0.0)
             cmd = encoder.build(self.ffmpeg, src, enc, encoder=self.kind,
                                 crf=int(self.cfg["crf"]),
                                 max_bitrate=int(self.cfg["max_bitrate"]),
                                 audio_bitrate=int(self.cfg["audio_bitrate"]))
-            code, err = encoder.run(
-                cmd, part.info["duration_ms"],
-                lambda p: on_step and on_step(part, "编码", p), self._holder)
-            if self.stopped:
-                raise Aborted("已停止")
-            if code != 0:
-                raise RuntimeError("编码失败：%s" % (err.splitlines()[-1][:200] if err else code))
+            stamp = Path(d, "encoded.json")
+            source_tag = Path(src + ".etag").read_text(encoding="utf-8")
+            etag = source_tag.rsplit(" ", 1)[-1]
+            recipe = {"source": source_tag, "command": cmd,
+                      "ffmpeg_mtime": os.stat(self.ffmpeg).st_mtime_ns}
+            try:
+                cached = json.loads(stamp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cached = {}
+            if (not etag.startswith('"') or cached.get("recipe") != recipe or not os.path.isfile(enc)
+                    or os.stat(enc).st_mtime_ns != cached.get("mtime_ns")
+                    or os.path.getsize(enc) != cached.get("bytes")):
+                stamp.unlink(missing_ok=True)
+                step("编码", 0.0)
+                code, err = encoder.run(
+                    cmd, part.info["duration_ms"],
+                    lambda p: on_step and on_step(part, "编码", p), self._holder)
+                if self.stopped:
+                    raise Aborted("已停止")
+                if code != 0:
+                    raise RuntimeError("编码失败：%s" % (err.splitlines()[-1][:200] if err else code))
+                stamp.write_text(json.dumps({"recipe": recipe,
+                                             "mtime_ns": os.stat(enc).st_mtime_ns,
+                                             "bytes": os.path.getsize(enc)}), encoding="utf-8")
 
             step("校验", 0.0)
+            if not part.info["frames"] and not self.cfg.get("check_ssim", True):
+                part.info = probe.probe(self.ffprobe, src, count_frames=True)
             report = verify.verify(
-                self.ffmpeg, src, enc,
+                self.ffmpeg, src, enc, ffprobe=self.ffprobe, source=part.info, holder=self._holder,
                 expect_duration_ms=part.info["duration_ms"],
                 expect_frames=part.info.get("frames") or 0,
                 check_ssim=bool(self.cfg.get("check_ssim", True)),
                 on_stage=lambda name: on_step and on_step(part, "校验·" + name, -1))
             part.ssim = report.get("ssim", -1.0)
+            if self.stopped:
+                raise Aborted("已停止")
             if not report["ok"]:
                 raise RuntimeError("校验不过：" + "；".join(report["issues"]))
             new_size = os.path.getsize(enc)
-            if new_size >= part.bytes:
+            if new_size > part.bytes * (1 - MIN_SAVING):
                 part.status = "skip"
-                part.message = "压完 %.1f MB 反而更大" % (new_size / 1048576.0)
+                part.message = "压完 %.1f MB，节省不足 15%%" % (new_size / 1048576.0)
                 self.log("warn", "%s：%s" % (part.title, part.message))
-                self._cleanup(d, keep_src=True)
+                self._cleanup(d)
                 return part
 
             step("上传", 0.0)
+            if self.stopped:
+                raise Aborted("已停止")
+            if self.cfg.get("pause_when_live") and self.client.live()[0]:
+                self.stopped = True
+                raise Aborted("已开播，暂停回传")
+            self._archive(d, part)
             done = self.client.upload(
                 part.rec_id, part.idx, enc,
+                source_etag=etag if etag.startswith('"') else None,
                 chunk_mb=int(self.cfg.get("chunk_mb", 8)),
                 on_progress=lambda a, b: on_step and on_step(part, "上传", a / b if b else 0),
                 stop=lambda: self.stopped)
@@ -235,7 +300,7 @@ class Session:
             part.status = "done"
             part.message = "省 %.1f MB（SSIM %.3f）" % (part.saved / 1048576.0, part.ssim)
             self.log("info", "%s：完成，%s" % (part.title, part.message))
-            self._archive(d, part)
+            self._cleanup(d)
             return part
 
         except Aborted as exc:
@@ -259,31 +324,25 @@ class Session:
         """压好的原件按天留一份，误删了能反向上传回去。"""
         keep = int(self.cfg.get("keep_days", 7) or 0)
         src = os.path.join(folder, "src.mp4")
-        if keep <= 0 or not os.path.exists(src):
-            self._cleanup(folder, keep_src=False)
+        if keep <= 0:
             return
         dst_dir = os.path.join(self.work, "archive", time.strftime("%Y-%m-%d"))
         os.makedirs(dst_dir, exist_ok=True)
         dst = os.path.join(dst_dir, "%d_p%d.mp4" % (part.rec_id, part.idx))
+        if os.path.exists(dst):
+            dst = os.path.join(dst_dir, "%d_p%d_%d.mp4" % (
+                part.rec_id, part.idx, time.time_ns()))
+        os.replace(src, dst)
+
+    @staticmethod
+    def _cleanup(folder: str) -> None:
+        directory = Path(folder)
+        for name in ("enc.mp4", "sample.mp4", "src.mp4", "src.mp4.etag", "encoded.json"):
+            (directory / name).unlink(missing_ok=True)
         try:
-            os.replace(src, dst)
+            directory.rmdir()
         except OSError:
             pass
-        self._cleanup(folder, keep_src=False)
-
-    def _cleanup(self, folder: str, keep_src: bool) -> None:
-        for name in ("enc.mp4", "sample.mp4"):
-            path = os.path.join(folder, name)
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except OSError:
-                pass
-        if not keep_src:
-            try:
-                shutil.rmtree(folder, ignore_errors=True)
-            except OSError:
-                pass
 
     def prune_archive(self) -> None:
         """删掉超过 keep_days 的原件目录。"""
@@ -295,7 +354,11 @@ class Session:
         for name in os.listdir(root):
             path = os.path.join(root, name)
             try:
+                if time.strftime("%Y-%m-%d", time.strptime(name, "%Y-%m-%d")) != name:
+                    continue
+                if Path(path).resolve().parent != Path(root).resolve():
+                    continue
                 if os.path.isdir(path) and os.path.getmtime(path) < limit:
                     shutil.rmtree(path, ignore_errors=True)
-            except OSError:
+            except (OSError, ValueError):
                 continue
