@@ -10,8 +10,8 @@
 
 | 测试 | 命令 | 覆盖 |
 |---|---|---|
-| 全量自测 | `PYTHONIOENCODING=utf-8 .venv-host/Scripts/python.exe selftest.py` | 240 项：协议解析、store、账号、房间、采集链路（mock WebSocket）、事件类型、按房间事件开关、定时调度、历史导入（SC/上舰定位开播）、CPU 读数、HTML 断言 |
-| Flask 契约 | `.venv-host/Scripts/python.exe tests/test_flask_api.py` | 28 项：路由行为、鉴权（header/query）、400 校验、SPA fallback、场次删除 / 下播归属 / 导出区间、日志下载 |
+| 全量自测 | `PYTHONIOENCODING=utf-8 .venv-host/Scripts/python.exe selftest.py` | 260 项：协议解析、store、账号、房间、采集链路（mock WebSocket）、事件类型、按房间事件开关、定时调度、人气采样、历史导入（SC/上舰定位开播）、CPU 读数、HTML 断言 |
+| pytest 测试集 | `.venv-host/Scripts/python.exe -m pytest tests/`（`test_flask_api.py` 单跑 35 项） | 共 116 项：路由行为、鉴权（header/query）、400 校验、SPA fallback、场次删除 / 下播归属 / 导出区间、日志下载，以及开播时段 / 动态计划 / 通知 / 人气采样 / 录像重传 / 播放地址等分文件测试 |
 | CDP 界面检查 | `node .state/ui-check-flask.js`（先起本地服务） | 33 项：门禁、五页渲染、数据页两个标签、默认最新一页、往上滑追加、跟随按钮、动态面板、无 JS 异常、窄屏无溢出 |
 | 测试源检查 | `node .state/ui-check-test-source.js`（先起测试源数据） | 24 项：uid=0 测试源、本地 MP4、复用数据、默认最新一页、往上滑追加、回放跟随当前弹幕在栏顶、测试源动态提示 |
 | 账号上传回归 | `node .state/ui-check-accounts.js`（先起本地服务） | 7 项：上传 / 删除账号后列表仍为数组，不出现 3 条伪账号 |
@@ -32,7 +32,8 @@
 
 ```bash
 cd frontend
-node node_modules/vite/bin/vite.js build   # 产物输出 ../web/dist/（入库）
+npm run build                              # 产物输出 ../web/dist/（入库）
+# 或 node node_modules/vite/bin/vite.js build
 ```
 
 - `web/dist/` 是**入库**的（部署可复现），但 `node_modules/` 忽略。

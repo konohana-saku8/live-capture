@@ -7,8 +7,8 @@
 | 组成 | 形态 |
 |---|---|
 | HTTP 服务 | `waitress.serve`（未安装则退回 Werkzeug），监听 `0.0.0.0:8765`，16 线程 |
-| `DynamicScheduler` | 常驻 daemon 线程，每 30 秒 `_tick()` 对表，只拉到点的采集器的动态 |
-| `NotifierScheduler` | 常驻 daemon 线程，每 5 秒对表；开播按 `notify_live_seconds`（默认 60）探状态，动态按 `notify_dyn_seconds`（默认 300）轮询，有新变化推飞书 |
+| `DynamicScheduler` | 常驻 daemon 线程，每 5 秒 `_tick()` 对表，只拉到点的采集器的动态（计划按 `dyn_poll` / `dyn_interval` / `dyn_windows` 算，失败按 60→1800 秒退避） |
+| `NotifierScheduler` | 常驻 daemon 线程，每 5 秒对表；开播按 `notify_live_seconds`（默认 60，下限 20）探状态并支持按房间设置检测时段，动态按 `notify_dyn_seconds`（默认 300，下限 60）轮询，有新变化推飞书；webhook / 签名密钥按 up 主保存 |
 | `RoomWorker × N` | **每个直播间一条 daemon 线程**，线程内 `asyncio.run()` 跑 websockets 长连接 |
 | 共享状态 | `CaptureManager` 持一把 `RLock` 保护 `workers` 与各自 `state` 字典；HTTP 侧只读快照 |
 
@@ -23,7 +23,7 @@
 | `app/api/*.py` | Blueprint 按域分组：public / overview / rooms / capture / feed / recordings / dynamics / accounts / admin |
 | `app/scheduler.py` | `DynamicScheduler`：按 up 主的定时动态抓取 |
 | `capture.py` | B 站协议：封包编解码、心跳、zlib 解压（protover=2）、`BiliApi`、`RoomWorker`、`CaptureManager` |
-| `store.py` | SQLite 六张表 + `MIGRATIONS` 增量迁移 + 场次切分 + 游标分页查询 |
+| `store.py` | SQLite 九张表 + `MIGRATIONS` 增量迁移 + 场次切分 + 游标分页查询（含 `room_peak` 人气采样、动态告警记账表） |
 | `recordings.py` / `remux.py` | 录像元数据、场次匹配、启动对账；单线程 remux 队列（`-c copy` 转 MP4） |
 | `rooms.py` | `data/rooms.json`：采集器（up 主）清单，开关、参数、定时配置 |
 | `accounts.py` | B 站 cookie 账号池（CSV 解析、profile 补拉、启停用） |
@@ -50,7 +50,7 @@ B站 WSS 推送
 
 自动录制：采集器参数 `auto_record` 开启后，`LIVE`/补记开播/启动时已在播都会起一个独立录制线程，向 `playUrl` 取 HTTP-FLV 地址直接落盘到 `data/recordings/<room_id>/`，不需要 ffmpeg；`PREPARING`、手动停止、采集线程退出时关闭。断流会用新地址续录为 `_p2.flv` 等分片；剩余空间低于 1GB 时停止并报错，低于 2GB 页面预警。清晰度由 `record_qn` 指定（默认 250=720P），B 站未登录可能降级，`actual_qn` 记录真实值。
 
-下播后处理：`RecordingService.finish()` 把录像标成 `pending` 并交给 `remux.py` 的单线程队列，用 `ffmpeg -c copy -movflags +faststart` 无损转成 MP4；成功后删除 FLV，失败保留原文件并标 `failed`；没有 ffmpeg 时停在 `flv`，前端用 mpegts.js 回退播放。服务启动时 `reconcile()` 会重新排队上次中断的录像。
+下播后处理：`RecordingService.finish()` 把录像标成 `pending` 并交给 `remux.py` 的单线程队列，每片各自用 `ffmpeg -c copy -movflags +faststart` 无损转成 MP4（**不做跨分片 concat copy**，断流重连后的分片参数集可能不同，拼接会让后半段音视频全损）。全部转成功后 FLV 原片归档到 `data/cache/flv/<room_id>/`（`keep_flv` 默认开，`flv_parts[].path` 改写为归档路径；关掉才真删），失败保留原文件并标 `failed`；没有 ffmpeg 时停在 `flv`，前端用 mpegts.js 回退播放。服务启动时 `reconcile()` 会重新排队上次中断的录像，夜间 3–8 点只重试 `status=failed` 的分片。
 
 数据页：`/live` 用 `/api/sessions?with_recordings=1` 的场 / 场间做日历索引，数据预览、场次删除和导出都在这里；录制中通过 `/api/live/flv` 同源代理 + mpegts.js 播实时画面，下播后播 `/api/recordings/<id>/media` 的 MP4；选中场次后弹幕 / SC / 事件默认取**最新一页**；滚到列顶时才向前**追加**更早的页，直播 / 尾部场间的新消息继续追加到列尾。所有滚动加载只往已有列表里加行，不整页替换。点击消息按 `received_at - recording.started_at` 跳转；回放当前播放位置对应的消息已加载时，跟随会把该消息固定在对应栏的第一行，手机窄高下能看到更多后续内容。页面顶部另有「up 主动态」标签，动态的预览、定时抓取和译文编辑也在这里；采集器页 `/rooms` 只保留抓取状态和开关。
 

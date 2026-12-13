@@ -48,7 +48,7 @@ B 站直播弹幕 / SC / 礼物 / 动态采集服务，运行在手机 Termux �
 
 选中一场就是回放台：MP4 播放器 + 三列并排的弹幕 / Super Chat / 直播间事件，按时间轴对齐。点某条消息可以跳到对应画面；只看某一列就取消另外两列的勾选。
 
-播放器下方是本场录像文件：MP4 分 P 与 FLV 原片分开列，各自能单独删。分 P 是定稿产物，FLV 原片只作留档。
+播放器下方是本场录像文件：MP4 分 P 与 FLV 原片分开列，各自能单独删。分 P 是定稿产物；FLV 原片在 MP4 全部转成功后归档到 `data/cache/flv/`，只作留档，重跑 remux 时仍按归档路径读得到。
 
 同一个页面的第二个标签：这位 up 主的 B 站动态，原文 + 译文，可手动抓取、按关键词搜、单独改译文。定时抓取的开关和时间在采集器页按 up 主分别设置。
 
@@ -76,7 +76,7 @@ B 站直播弹幕 / SC / 礼物 / 动态采集服务，运行在手机 Termux �
 
 账号池只收 cookie CSV（Netscape 或扩展导出都行），对外只回 SESSDATA 掩码；下面是采集参数：压缩协议、心跳间隔、静默重连、监听地址与端口、访问口令。
 
-全局配置可调整开播和动态检测间隔。各直播间在采集器页单独设置飞书机器人和提醒类型。
+全局配置可调整开播和动态检测间隔的默认下限。各直播间在采集器页单独设置开播检测时段、动态检查计划、飞书机器人（webhook + 签名密钥）和提醒类型。
 
 ### 日志
 
@@ -97,7 +97,7 @@ B 站直播弹幕 / SC / 礼物 / 动态采集服务，运行在手机 Termux �
 |---|---|
 | [architecture.md](architecture.md) | 进程 / 线程模型、模块分工、一条弹幕的完整路径 |
 | [api.md](api.md) | 全部 HTTP 路由、鉴权方式、分页与参数语义 |
-| [data-model.md](data-model.md) | SQLite 五张表、场次（场 / 场间 / 未分段）切分口径、迁移规则 |
+| [data-model.md](data-model.md) | SQLite 九张表（含人气采样、动态告警）、场次（场 / 场间 / 未分段）切分口径、迁移规则 |
 | [operations.md](operations.md) | 部署到手机、更新发布、SSH 接入、灭屏保活、故障恢复 |
 | [development.md](development.md) | 本地开发、三套测试、前端构建、改代码的约定 |
 | [pitfalls.md](pitfalls.md) | 踩坑积累：B 站接口怪癖、Android 限制、工具链坑、历史 bug 复盘 |
@@ -121,7 +121,7 @@ B 站直播弹幕 / SC / 礼物 / 动态采集服务，运行在手机 Termux �
 
 ## 快速上手（AI 助手视角）
 
-1. **改后端**：业务逻辑在 `store.py / capture.py / rooms.py / accounts.py / dynamics.py`，HTTP 层在 `app/`（Flask 蓝图）。改完必跑 `python selftest.py` + `python tests/test_flask_api.py`。
+1. **改后端**：业务逻辑在 `store.py / capture.py / rooms.py / accounts.py / dynamics.py`，HTTP 层在 `app/`（Flask 蓝图）。改完必跑 `python selftest.py` + `python -m pytest tests/`（116 项；Flask 契约单跑 `tests/test_flask_api.py`）。
 2. **改前端**：源码在 `frontend/`（Vite + Vue 3 + TS），构建产物输出 `web/dist/` 并入库。改完必跑 `node --check` 相关脚本 + CDP 界面检查。
 3. **发布到手机**：scp 推文件 → 重启服务 → health 验证。详见 operations.md 与 `.skills/deploy-termux/`。
 4. **排障**：先看 `data/service.log`（手机端）与 pitfalls.md 的历史案例。

@@ -9,7 +9,7 @@
 | SSH | `ssh phone`（Termux sshd 默认 8022 端口，公钥免密）；USB 兜底 `adb forward tcp:8022 tcp:8022` + `ssh phone-usb` |
 | 部署目录 | `~/live-capture`（Termux 私有目录） |
 | Python | `.venv` 虚拟环境（Flask 3 + waitress + websockets 17.4）；系统 python3 **没有**这些依赖 |
-| 数据 | `~/live-capture/data/`（capture.db、rooms.json、config.json、service.pid；应用日志在 `logs/service.log`，按 5MB 轮转；录像在 `recordings/<room_id>/`，下播 remux 后只留 MP4） |
+| 数据 | `~/live-capture/data/`（capture.db、rooms.json、config.json、service.pid；应用日志在 `logs/service.log`，按天轮转；MP4 在 `recordings/<room_id>/`，下播 remux 后 FLV 原片归档到 `cache/flv/<room_id>/`，通知状态在 `notify-state.json`） |
 | 录像依赖 | `pkg install ffmpeg`（下播后无损 remux；未安装时保留 FLV，页面回退 mpegts.js 播放） |
 
 ## 常规发布流程
