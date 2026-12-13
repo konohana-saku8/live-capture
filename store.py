@@ -184,6 +184,16 @@ CREATE TABLE IF NOT EXISTS recordings (
   created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rec_room ON recordings(room_id, started_at DESC);
+
+-- 心跳带来的房间人气值（接近同接）。只在采集运行时写采样，历史不补。
+-- 每 30 秒一条，按场次窗口取 MAX 得最高同接；量级远小于弹幕表。
+CREATE TABLE IF NOT EXISTS room_peak (
+  seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+  room_id   INTEGER NOT NULL,
+  ts        INTEGER NOT NULL,
+  value     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_peak_room_ts ON room_peak(room_id, ts);
 """
 
 # 升级旧库：早期版本没有表情图片字段，历史导入也需要一个去重键
@@ -531,6 +541,22 @@ class Store:
             self.invalidate_segments(rid)
         return added
 
+    def add_peak(self, room_id, ts, value):
+        """记录一次房间人气值采样（ts 毫秒）。写入失败不能影响采集线程。"""
+        try:
+            self._write("INSERT INTO room_peak(room_id, ts, value) VALUES (?,?,?)",
+                        (int(room_id), int(ts), int(value)))
+            return True
+        except sqlite3.Error:
+            return False
+
+    def peak_between(self, room_id, start, end):
+        """取时间窗内的人气峰值；无采样返回 None。"""
+        row = self._q("SELECT MAX(value) FROM room_peak "
+                      "WHERE room_id=? AND ts>=? AND ts<?",
+                      (int(room_id), int(start), int(end)), one=True)
+        return row[0] if row and row[0] is not None else None
+
     def start_run(self, room_id, config):
         cur = self._write(
             "INSERT INTO runs(room_id, started_at, config_json) VALUES (?,?,?)",
@@ -546,7 +572,7 @@ class Store:
         rid = _as_int(room_id)
         mid = _as_int(mid)
         with self.lock:
-            for table in ("danmaku", "sc_message", "room_event", "dynamic_alerts", "dynamic_alert_baseline"):
+            for table in ("danmaku", "sc_message", "room_event", "room_peak", "dynamic_alerts", "dynamic_alert_baseline"):
                 if rid:
                     self.db.execute("DELETE FROM %s WHERE room_id=?" % table,
                                     (rid,))

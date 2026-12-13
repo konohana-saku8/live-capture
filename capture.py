@@ -1178,6 +1178,8 @@ class RoomWorker:
                 pop = parse_popularity(packet)
                 if pop is not None:
                     self._set(popularity=pop)
+                    # 房间人气值落库：只采样不补历史，用来在趋势里看最高同接。
+                    self.store.add_peak(self.room_id, int(time.time() * 1000), pop)
                 continue
             if packet.operation != OP_MESSAGE:
                 continue
